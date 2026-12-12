@@ -33,6 +33,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let share_clipboard = !args.iter().any(|a| a == "--no-clipboard");
     let args: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--no-clipboard").collect();
+    if matches!(args.as_slice(), [] | ["pair", ..]) && share_clipboard {
+        restart_without_malloc_cache();
+    }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     let result = match args.as_slice() {
         [] => rt.block_on(run(None, share_clipboard)),
@@ -136,6 +139,22 @@ pub fn devices_text<'a>(peers: impl Iterator<Item = (&'a store::Peer, bool)>) ->
         .map(|(p, on)| format!("{}\t{}\t{}\n", p.name, p.key.fingerprint(), if on { "connected" } else { "not connected" }))
         .collect();
     if lines.is_empty() { "No paired phones. Pair one with `cds pair`.\n".into() } else { lines.concat() }
+}
+
+/// macOS malloc keeps freed big blocks for reuse, so one big image copied would keep
+/// the daemon at its size until it exits. `MallocLargeCache=0` turns that off; malloc
+/// reads it at launch, so the daemon starts itself again once with it set (same pid).
+fn restart_without_malloc_cache() {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("MallocLargeCache").is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("MallocLargeCache", "0")
+        .exec();
+    log::debug!("can't restart with MallocLargeCache=0: {err}");
 }
 
 /// Logs to stderr: `RUST_LOG` = error, warn, info (default), debug or trace.
