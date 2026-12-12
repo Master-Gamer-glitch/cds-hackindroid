@@ -3,16 +3,18 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cds_proto::{Envelope, Hello, Identity, Message, PairUri, PairingOffer, Platform, PublicKey, Sender, kind};
 use log::{debug, info, warn};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
 
 use crate::clipboard::{self, Clipboard, Recent};
 use crate::{bonjour, notify, store, system};
@@ -20,6 +22,18 @@ use crate::{bonjour, notify, store, system};
 /// The port cds listens on. If it is taken, any free port is used: phones find the
 /// Mac through Bonjour, so only the pairing QR code carries the port.
 pub const PORT: u16 = 47843;
+
+/// Connections still in the handshake (not yet known to be a paired phone or a pairing one),
+/// in all and from one address. Each lasts at most [`cds_proto::HANDSHAKE_TIMEOUT`].
+const MAX_HANDSHAKES: usize = 32;
+const MAX_HANDSHAKES_PER_IP: usize = 4;
+/// Wait after a failed accept (out of file descriptors, say) before the next one.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Open files the daemon asks for (capped by the hard limit).
+const NOFILE: u64 = 4096;
+/// Longest control request, and how long one may take to arrive.
+const MAX_CTL_LINE: u64 = 4096;
+const CTL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct State {
     dir: PathBuf,
@@ -34,6 +48,9 @@ pub struct State {
     clipboard: Option<Clipboard>,
     /// Clips sent or received lately.
     clips: Mutex<Recent>,
+    handshakes: Arc<Mutex<Handshakes>>,
+    /// `ctl.lock`, locked for the daemon's life.
+    _lock: std::fs::File,
 }
 
 /// A connected phone. `sender` is how features reach it; `kick` ends the session.
@@ -53,7 +70,8 @@ pub fn ctl_path(dir: &std::path::Path) -> PathBuf {
 /// offer at start and prints its QR code (for `cds pair` with no daemon running).
 /// `share_clipboard` false (`--no-clipboard`) leaves the clipboard alone.
 pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>, share_clipboard: bool) -> io::Result<()> {
-    let ctl = bind_ctl(&dir).await?;
+    raise_fd_limit();
+    let (ctl, lock) = bind_ctl(&dir).await?;
     let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await {
         Ok(l) => l,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
@@ -85,6 +103,8 @@ pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>, share_clipboard: b
         next_id: AtomicU64::new(0),
         clipboard,
         clips: Mutex::new(Recent::new()),
+        handshakes: Arc::new(Mutex::new(Handshakes::default())),
+        _lock: lock,
     });
     let fingerprint = st.me.public().fingerprint();
     let _bonjour = bonjour::register(&name, "_cds._tcp", port, &[("id", &fingerprint)])
@@ -106,14 +126,94 @@ pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>, share_clipboard: b
             }
         });
     }
+    let mut failing = false;
     loop {
-        let (stream, addr) = listener.accept().await?;
+        let (stream, addr) = match listener.accept().await {
+            Ok(accepted) => {
+                failing = false;
+                accepted
+            }
+            Err(e) => {
+                // Out of descriptors or memory, or a connection reset before it was taken:
+                // none of it is a reason to stop. Logged once per run of failures.
+                if !failing {
+                    warn!("can't accept connections: {e}; retrying");
+                }
+                failing = true;
+                sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        let Some(pass) = Handshakes::enter(&st.handshakes, addr.ip()) else {
+            debug!("{addr}: too many handshakes in progress; closed");
+            continue;
+        };
         let st = st.clone();
         tokio::spawn(async move {
-            if let Err(e) = st.serve(stream, addr).await {
+            if let Err(e) = st.serve(stream, addr, pass).await {
                 debug!("{addr}: {e}");
             }
         });
+    }
+}
+
+/// Raises the soft open-files limit (256 by default on macOS) toward [`NOFILE`], so a burst
+/// of connections doesn't starve the daemon of descriptors.
+fn raise_fd_limit() {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit and setrlimit only read and write `lim`.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        let want = lim.rlim_max.min(NOFILE);
+        if lim.rlim_cur < want {
+            lim.rlim_cur = want;
+            match libc::setrlimit(libc::RLIMIT_NOFILE, &lim) {
+                0 => debug!("open-files limit raised to {want}"),
+                _ => debug!("can't raise the open-files limit: {}", io::Error::last_os_error()),
+            }
+        }
+    }
+}
+
+/// Counts connections in the handshake, in all and per source address.
+#[derive(Default)]
+struct Handshakes {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+/// One connection's place in [`Handshakes`], given back on drop.
+struct Pass {
+    handshakes: Arc<Mutex<Handshakes>>,
+    ip: IpAddr,
+}
+
+impl Handshakes {
+    /// Takes a place for a connection from `ip`, unless the limits are reached.
+    fn enter(this: &Arc<Mutex<Handshakes>>, ip: IpAddr) -> Option<Pass> {
+        let mut h = this.lock().unwrap();
+        let n = h.per_ip.get(&ip).copied().unwrap_or(0);
+        if h.total >= MAX_HANDSHAKES || n >= MAX_HANDSHAKES_PER_IP {
+            return None;
+        }
+        h.total += 1;
+        h.per_ip.insert(ip, n + 1);
+        Some(Pass { handshakes: this.clone(), ip })
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        let mut h = self.handshakes.lock().unwrap();
+        h.total -= 1;
+        if let Some(n) = h.per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                h.per_ip.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -144,14 +244,20 @@ impl State {
         Ok(uri)
     }
 
-    async fn serve(self: Arc<Self>, stream: TcpStream, addr: SocketAddr) -> cds_proto::Result<()> {
+    async fn serve(self: Arc<Self>, stream: TcpStream, addr: SocketAddr, pass: Pass) -> cds_proto::Result<()> {
         stream.set_nodelay(true)?;
         let offer = self.offer.lock().unwrap().clone().filter(|o| o.is_live());
-        let acc = cds_proto::accept(stream, &self.me, &self.hello, |k| self.is_paired(k), offer.as_deref()).await?;
+        let acc = cds_proto::accept(stream, &self.me, &self.hello, |k| self.is_paired(k), offer.as_deref()).await;
+        drop(pass); // the handshake is over, whichever way it went
+        let acc = acc?;
         let key = acc.conn.peer();
-        let name = acc.hello.name.clone();
+        // The phone picks its name: keep it to one short line before it goes anywhere.
+        let name = cds_proto::clean_name(&acc.hello.name).unwrap_or_else(|| "Android".into());
         if acc.new_pairing {
-            *self.offer.lock().unwrap() = None;
+            // A `cds pair` during the handshake may have opened a new offer: leave that one.
+            if let Some(used) = &offer {
+                close_offer(&mut self.offer.lock().unwrap(), used);
+            }
             self.add_peer(key, &name);
             info!("paired with {name:?} ({}) at {addr}", key.fingerprint());
             notify::show("Paired", &format!("{name} is paired with this Mac."));
@@ -163,8 +269,20 @@ impl State {
         let kick = Arc::new(Notify::new());
         let wants_clips = acc.hello.caps.iter().any(|c| c == clipboard::CAP);
         let link = Link { id, sender: acc.conn.sender(), kick: kick.clone(), clipboard: wants_clips };
-        if let Some(old) = self.connected.lock().unwrap().insert(key, link) {
-            old.kick.notify_one(); // the phone reconnected; the old session is dead
+        {
+            // Paired-ness was checked during the handshake, and `cds unpair` may have run
+            // since: check again with the peers locked, so an unpair either sees this session
+            // in `connected` and kicks it, or happens first and this session doesn't start.
+            // Lock order everywhere: peers, then connected.
+            let peers = self.peers.lock().unwrap();
+            let mut connected = self.connected.lock().unwrap();
+            if !peers.iter().any(|p| p.key == key) {
+                info!("{name:?} was unpaired during the handshake; closed");
+                return Ok(());
+            }
+            if let Some(old) = connected.insert(key, link) {
+                old.kick.notify_one(); // the phone reconnected; the old session is dead
+            }
         }
         let mut conn = acc.conn;
         let result = loop {
@@ -250,7 +368,6 @@ impl State {
         {
             warn!("can't save the paired phones: {e}");
         }
-        drop(peers);
         let mut connected = self.connected.lock().unwrap();
         for p in &gone {
             if let Some(link) = connected.remove(&p.key) {
@@ -267,27 +384,54 @@ impl State {
     }
 }
 
-/// Binds the control socket. A socket file nobody answers on is left over from a
-/// crash and is replaced; one that answers means cds is already running.
-async fn bind_ctl(dir: &std::path::Path) -> io::Result<UnixListener> {
+/// Closes the open offer if it is `used` (the same Arc, not just an equal one).
+fn close_offer<T>(open: &mut Option<Arc<T>>, used: &Arc<T>) {
+    if open.as_ref().is_some_and(|o| Arc::ptr_eq(o, used)) {
+        *open = None;
+    }
+}
+
+/// Takes `ctl.lock` (an flock held until the daemon exits, released by the system even after
+/// a crash), then binds the control socket. Two daemons starting at once can't both get past
+/// the lock, so the one that does may replace a socket file left over from a crash. A socket
+/// that answers means a cds without the lock (an older version) is running.
+async fn bind_ctl(dir: &std::path::Path) -> io::Result<(UnixListener, std::fs::File)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let running = || io::Error::new(io::ErrorKind::AddrInUse, "cds is already running");
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(dir.join("ctl.lock"))?;
+    // SAFETY: flock on a descriptor `lock` owns.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) { running() } else { e });
+    }
     let path = ctl_path(dir);
     if UnixStream::connect(&path).await.is_ok() {
-        return Err(io::Error::new(io::ErrorKind::AddrInUse, "cds is already running"));
+        return Err(running());
     }
     let _ = std::fs::remove_file(&path);
-    UnixListener::bind(&path)
+    Ok((UnixListener::bind(&path)?, lock))
 }
 
 /// One request line per connection, answered with text and closed. A reply starting
 /// with "ERR " is an error.
 async fn control(st: Arc<State>, ctl: UnixListener) {
     loop {
-        let Ok((stream, _)) = ctl.accept().await else { continue };
+        let stream = match ctl.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                debug!("control socket: {e}");
+                sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
         let st = st.clone();
         tokio::spawn(async move {
             let (rd, mut wr) = stream.into_split();
             let mut line = String::new();
-            if BufReader::new(rd).read_line(&mut line).await.is_err() {
+            let read = timeout(CTL_TIMEOUT, BufReader::new(rd.take(MAX_CTL_LINE)).read_line(&mut line)).await;
+            if !matches!(read, Ok(Ok(_))) || !line.ends_with('\n') {
+                let _ = wr.write_all(b"ERR bad request").await;
                 return;
             }
             let line = line.trim_end();
@@ -315,5 +459,46 @@ pub async fn request(dir: &std::path::Path, line: &str) -> io::Result<Option<Str
     match reply.strip_prefix("ERR ") {
         Some(e) => Err(io::Error::other(e.to_string())),
         None => Ok(Some(reply)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_used_offer_is_closed() {
+        let used = Arc::new(PairingOffer::new(cds_proto::PAIRING_TTL));
+        let newer = Arc::new(PairingOffer::new(cds_proto::PAIRING_TTL));
+        let mut open = Some(newer.clone());
+        close_offer(&mut open, &used);
+        assert!(open.as_ref().is_some_and(|o| Arc::ptr_eq(o, &newer)), "a newer offer stays open");
+        let mut open = Some(used.clone());
+        close_offer(&mut open, &used);
+        assert!(open.is_none());
+    }
+
+    #[test]
+    fn handshakes_are_capped_in_all_and_per_address() {
+        let h = Arc::new(Mutex::new(Handshakes::default()));
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        let mut held: Vec<Pass> = (0..MAX_HANDSHAKES_PER_IP).map(|_| Handshakes::enter(&h, ip(1)).unwrap()).collect();
+        assert!(Handshakes::enter(&h, ip(1)).is_none(), "per-address limit");
+        // Others still get in, up to the total.
+        for n in 2.. {
+            match Handshakes::enter(&h, ip(n)) {
+                Some(p) => held.push(p),
+                None => break,
+            }
+        }
+        assert_eq!(held.len(), MAX_HANDSHAKES);
+        assert!(Handshakes::enter(&h, ip(200)).is_none(), "total limit");
+        // Places come back when handshakes end.
+        held.remove(0);
+        let again = Handshakes::enter(&h, ip(1)).unwrap();
+        assert!(Handshakes::enter(&h, ip(1)).is_none());
+        drop((again, held));
+        let h = h.lock().unwrap();
+        assert_eq!((h.total, h.per_ip.len()), (0, 0));
     }
 }

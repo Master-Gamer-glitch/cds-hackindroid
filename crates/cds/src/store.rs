@@ -1,6 +1,7 @@
 //! What cds keeps on disk, in `~/Library/Application Support/cds`:
 //! `identity.key` (this Mac's Noise secret key, 0600) and `peers.tsv` (paired phones:
-//! base64url public key, tab, name).
+//! base64url public key, tab, name). The daemon also keeps `ctl.sock` (its control socket)
+//! and `ctl.lock` (locked while it runs) there.
 
 use std::fs;
 use std::io::{self, Write};
@@ -25,7 +26,7 @@ pub fn identity(dir: &Path) -> io::Result<Identity> {
             .map_err(|e| io::Error::other(format!("{}: {e}", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let id = Identity::generate();
-            write_private(&path, &id.to_secret_bytes())?;
+            replace_private(dir, "identity.key", &id.to_secret_bytes())?;
             Ok(id)
         }
         Err(e) => Err(e),
@@ -47,9 +48,7 @@ pub fn peers(dir: &Path) -> io::Result<Vec<Peer>> {
 }
 
 pub fn save_peers(dir: &Path, peers: &[Peer]) -> io::Result<()> {
-    let tmp = dir.join("peers.tsv.tmp");
-    write_private(&tmp, format_peers(peers).as_bytes())?;
-    fs::rename(tmp, dir.join("peers.tsv"))
+    replace_private(dir, "peers.tsv", format_peers(peers).as_bytes())
 }
 
 fn parse_peers(text: &str) -> Vec<Peer> {
@@ -68,6 +67,14 @@ fn format_peers(peers: &[Peer]) -> String {
 /// Names come from the phone: keep them on one line.
 fn clean(name: &str) -> String {
     name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// Writes `name` in `dir` through a temporary file and a rename, so a crash or a full disk
+/// leaves the old file or the new one, never a torn one.
+fn replace_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    write_private(&tmp, bytes)?;
+    fs::rename(tmp, dir.join(name))
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -97,6 +104,7 @@ mod tests {
         assert_eq!(a.public(), b.public());
         let mode = fs::metadata(dir.join("identity.key")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        assert!(!dir.join("identity.key.tmp").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

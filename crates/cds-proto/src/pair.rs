@@ -67,6 +67,21 @@ pub struct PairUri {
     pub addrs: Vec<SocketAddr>,
 }
 
+/// A device name received from the other side (a Hello), made safe to store and show: control
+/// characters dropped, cut to at most [`MAX_NAME_LEN`] bytes at a character boundary, spaces
+/// trimmed. `None` if nothing is left.
+pub fn clean_name(name: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in name.chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MAX_NAME_LEN {
+            break;
+        }
+        out.push(c);
+    }
+    let out = out.trim();
+    (!out.is_empty()).then(|| out.to_string())
+}
+
 fn check_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_NAME_LEN || name.chars().any(char::is_control) {
         return Err(Error::BadUri("name"));
@@ -264,6 +279,17 @@ impl fmt::Debug for PairingOffer {
 mod tests {
     use super::*;
     use crate::Identity;
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name(" Studio\t"), Some("Studio".into()));
+        assert_eq!(clean_name("Galaxy\nTab\u{1b}[2J"), Some("GalaxyTab[2J".into()));
+        assert_eq!(clean_name("\n\u{7f} "), None);
+        // Cut at a character boundary: 31 two-byte characters fit in 63 bytes.
+        let long = "é".repeat(40);
+        assert_eq!(clean_name(&long), Some("é".repeat(31)));
+        assert_eq!(clean_name(&"x".repeat(100)).unwrap().len(), MAX_NAME_LEN);
+    }
 
     fn sample() -> PairUri {
         PairUri {

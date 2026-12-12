@@ -128,9 +128,14 @@ pub fn pair_text(uri: &str, show: PairShow) -> String {
             "\n{uri}\n\nOr copy this link to the phone and open cds: it takes the link from the clipboard.\n"
         ),
     };
+    // The phone asks before it pairs and shows this code: the user checks they match.
+    let check = match cds_proto::parse_pair_uri(uri) {
+        Ok(p) => format!("Check the phone shows {} before you tap Pair.\n", p.key.pair_code()),
+        Err(_) => String::new(),
+    };
     format!(
         "{qr}{link}\nScan this with the Android phone's camera and open the link in cds.\n\
-         The code works once, for 10 minutes. Keep cds running.\n"
+         {check}The code works once, for 10 minutes. Keep cds running.\n"
     )
 }
 

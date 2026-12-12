@@ -18,9 +18,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- allowBackup false: identity.key and the paired Mac must not go into backups. -->
     <application
         android:label="cds"
         android:hasCode="true"
+        android:allowBackup="false"
         android:extractNativeLibs="false">
 
         <!-- No UI yet: starts the service, takes cds://pair links, finishes. -->
@@ -96,9 +98,10 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
+        <!-- Not exported: only the system sends these, and it reaches unexported receivers. -->
         <receiver
             android:name="org.hackindroid.cds.BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />

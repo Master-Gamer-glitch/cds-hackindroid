@@ -163,9 +163,13 @@ const FRAMEWORK_REFS: &[(&str, u32)] = &[
     ("mipmap/sym_def_app_icon", 0x010d0000),
 ];
 
+/// An attribute's format as aapt2 names it, and its enum or flag values.
+#[cfg(test)]
+pub type Format = (&'static str, Vec<(String, u32)>);
+
 /// The attribute table for tests: name, id, aapt2's format name and enum or flag values.
 #[cfg(test)]
-pub fn attrs() -> impl Iterator<Item = (&'static str, u32, (&'static str, Vec<(String, u32)>))> {
+pub fn attrs() -> impl Iterator<Item = (&'static str, u32, Format)> {
     ATTRS.iter().map(|&(name, id, kind)| {
         let named = |v: Vec<(&str, u32)>| v.into_iter().map(|(n, v)| (n.to_string(), v)).collect();
         let kind = match kind {
