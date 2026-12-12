@@ -7,3 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cds-proto = { path = "../cds-proto" }
+libc = "0.2"
+log = { version = "0.4", features = ["std"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSImageRep", "NSBitmapImageRep"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSString"] }
+qrcode = { version = "0.14", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "macros", "time", "sync"] }

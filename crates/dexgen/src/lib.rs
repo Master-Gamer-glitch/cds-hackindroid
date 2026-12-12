@@ -55,7 +55,12 @@ pub struct NativeMethod {
 }
 
 /// Writes one dex file (format 035, so every supported Android loads it) holding `classes`.
+///
+/// Panics if a class is malformed (bad descriptor, a constructor whose parameters don't match
+/// its super constructor or its fields, duplicate members): the classes are fixed at build time,
+/// so a mistake is a bug to fix, not an error to handle.
 pub fn write_dex(classes: &[Class]) -> Vec<u8> {
-    let _ = classes;
-    todo!("dexgen: implement the dex writer")
+    writer::write(classes)
 }
+
+mod writer;

@@ -1,0 +1,156 @@
+# Publishes a GitHub Release with a universal macOS binary and the Android APK for every version tag.
+# vX.Y.Z -> latest release; vX.Y.Z-alpha.N / -beta.N / -rc.N -> pre-release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)publish, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  apk:
+    # The Ubuntu image ships NDK 30; the macOS images stop at 29.
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: 30.0.16248370
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Tag must match the workspace version
+        run: |
+          v=$(awk -F'"' '/^\[/ { s = $0 } s == "[workspace.package]" && /^version *=/ { print $2; exit }' Cargo.toml)
+          if [ "v$v" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match the workspace version $v in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Toolchain
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+
+      - name: Release signing key
+        env:
+          KEY_PEM: ${{ secrets.CDS_APK_KEY_PEM }}
+          CERT_PEM: ${{ secrets.CDS_APK_CERT_PEM }}
+        run: |
+          if [ -n "$KEY_PEM" ] && [ -n "$CERT_PEM" ]; then
+            umask 077
+            printf '%s\n' "$KEY_PEM" > "$RUNNER_TEMP/cds-apk-key.pem"
+            printf '%s\n' "$CERT_PEM" > "$RUNNER_TEMP/cds-apk-cert.pem"
+            echo "CDS_APK_KEY=$RUNNER_TEMP/cds-apk-key.pem" >> "$GITHUB_ENV"
+            echo "CDS_APK_CERT=$RUNNER_TEMP/cds-apk-cert.pem" >> "$GITHUB_ENV"
+          else
+            case "$TAG" in
+              *-*)
+                echo "::warning::CDS_APK_KEY_PEM / CDS_APK_CERT_PEM not set; the pre-release APK is signed with a debug key and won't update an APK signed with the release key" ;;
+              *)
+                echo "::error::CDS_APK_KEY_PEM and CDS_APK_CERT_PEM secrets must be set (PKCS#8 PEM key, X.509 PEM cert) to sign a release APK"
+                exit 1 ;;
+            esac
+          fi
+
+      - name: Build the APK
+        run: cargo xtask apk --release --out "cds-$TAG-android.apk"
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/cds-apk-*.pem
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apk
+          path: cds-${{ env.TAG }}-android.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: apk
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0 # tags, to find the previous release
+
+      - name: Toolchain
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build universal binary
+        run: |
+          cargo build --release --locked -p cds --target aarch64-apple-darwin
+          cargo build --release --locked -p cds --target x86_64-apple-darwin
+          mkdir dist
+          lipo -create -output dist/cds \
+            target/aarch64-apple-darwin/release/cds \
+            target/x86_64-apple-darwin/release/cds
+          lipo -verify_arch dist/cds arm64 x86_64
+          cp README.md LICENSE dist/
+          tar -czf "cds-$TAG-macos-universal.tar.gz" -C dist .
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: apk
+
+      - name: Checksums
+        run: shasum -a 256 "cds-$TAG-macos-universal.tar.gz" "cds-$TAG-android.apk" > checksums.txt
+
+      - name: Release notes from the README changelog
+        run: |
+          # Fails the release if an entry has no "Type:" prefix.
+          .github/release-notes.sh "$TAG" > notes.md
+          if [ -s notes.md ]; then
+            echo "NOTES=--notes-file=notes.md" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No entries under '### $TAG' in the README changelog; using generated notes"
+            echo "NOTES=--generate-notes" >> "$GITHUB_ENV"
+          fi
+
+      - name: Contributors since the previous tag
+        if: env.NOTES == '--notes-file=notes.md' # generated notes already credit authors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # @mentions make GitHub show a Contributors avatar row on the release.
+          if prev=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null); then
+            logins=$(gh api "repos/$GITHUB_REPOSITORY/compare/$prev...$TAG" --jq '.commits[].author.login // empty')
+          else
+            logins=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits?sha=$TAG" --jq '.[].author.login // empty')
+          fi
+          logins=$(echo "$logins" | { grep -v '\[bot\]$' || true; } | sort -uf)
+          if [ -n "$logins" ]; then
+            printf '\n### Contributors\n\n%s\n' "$(echo "$logins" | sed 's/^/@/' | paste -sd ' ' -)" >> notes.md
+          fi
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$TAG" in *-*) pre="--prerelease" ;; esac
+          files=("cds-$TAG-macos-universal.tar.gz" "cds-$TAG-android.apk" checksums.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+            if [ "$NOTES" != "--generate-notes" ]; then gh release edit "$TAG" "$NOTES"; fi
+          else
+            gh release create "$TAG" --verify-tag "$NOTES" $pre \
+              --title "cds $TAG" "${files[@]}"
+          fi

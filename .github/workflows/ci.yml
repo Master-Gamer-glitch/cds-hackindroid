@@ -1,0 +1,59 @@
+# Builds and tests every pull request and every push to main.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --locked -- -D warnings
+
+      - name: Build
+        run: cargo build --release --locked -p cds
+
+  android:
+    # The Ubuntu image ships NDK 30; the macOS images stop at 29.
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: 30.0.16248370
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          # Already on the image; sdkmanager makes sure, and fetches it if the image drops it.
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+          # The image points ANDROID_NDK_HOME at its default NDK (27); use ours.
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the APK
+        # No CDS_APK_KEY / CDS_APK_CERT: xtask signs with a generated debug key.
+        run: cargo xtask apk --release --out cds.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cds-apk
+          path: cds.apk
+          retention-days: 7

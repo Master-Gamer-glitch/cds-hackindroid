@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Plain-text manifest, compiled by `cargo xtask apk`. Literal strings only: there is no
+  resources.arsc, so no @string or @drawable references. The packer fills in uses-sdk
+  (minSdk 31, targetSdk 36).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.hackindroid.cds">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- mDNS needs a multicast lock; also satisfies the connectedDevice service type's
+         runtime prerequisite on Android 14+. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- allowBackup false: identity.key and the paired Mac must not go into backups. -->
+    <application
+        android:label="cds"
+        android:hasCode="true"
+        android:allowBackup="false"
+        android:extractNativeLibs="false">
+
+        <!-- No UI yet: starts the service, takes cds://pair links, finishes. -->
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            <meta-data android:name="android.app.lib_name" android:value="cds_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="cds" android:host="pair" />
+            </intent-filter>
+        </activity>
+
+        <!-- Opened by the tile and the notification action: reads the clipboard once it has
+             window focus (only the focused app may), sends it to the Mac, finishes. -->
+        <activity
+            android:name="org.hackindroid.cds.ClipActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            <meta-data android:name="android.app.lib_name" android:value="cds_android" />
+        </activity>
+
+        <!-- Share > cds: sends shared text or an image to the Mac's clipboard, finishes. -->
+        <activity
+            android:name="org.hackindroid.cds.ShareActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            <meta-data android:name="android.app.lib_name" android:value="cds_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name="org.hackindroid.cds.CdsService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name="org.hackindroid.cds.ClipTile"
+            android:exported="true"
+            android:label="Send clipboard"
+            android:icon="@android:drawable/ic_menu_share"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- The image from the Mac on the clipboard. Not exported: the clipboard service grants
+             the app that pastes read access to the one URI. -->
+        <provider
+            android:name="org.hackindroid.cds.ClipProvider"
+            android:authorities="org.hackindroid.cds.clip"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- Not exported: only the system sends these, and it reaches unexported receivers. -->
+        <receiver
+            android:name="org.hackindroid.cds.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
