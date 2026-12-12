@@ -205,6 +205,23 @@ pub fn read(env: &mut Env, context: &JObject) -> Result<Read> {
     })
 }
 
+/// The clipboard's text, wherever it came from (for pairing links copied on the Mac, which
+/// [`read`] skips as the Mac's).
+pub fn text(env: &mut Env, context: &JObject) -> Result<Option<String>> {
+    env.with_local_frame(8, |env| {
+        let manager = clipboard_manager(env, context)?;
+        let clip = env.call_method(&manager, jni_str!("getPrimaryClip"), jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
+        if clip.is_null() || env.call_method(&clip, jni_str!("getItemCount"), jni_sig!("()I"), &[])?.i()? < 1 {
+            return Ok(None);
+        }
+        let item = env
+            .call_method(&clip, jni_str!("getItemAt"), jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?
+            .l()?;
+        let text = env.call_method(&item, jni_str!("getText"), jni_sig!("()Ljava/lang/CharSequence;"), &[])?.l()?;
+        to_string(env, &text)
+    })
+}
+
 /// Reads what an `ACTION_SEND` share carries: text, or an image.
 pub fn read_share(env: &mut Env, context: &JObject, intent: &JObject) -> Result<Read> {
     env.with_local_frame(16, |env| {

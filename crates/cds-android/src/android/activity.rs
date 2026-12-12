@@ -217,7 +217,15 @@ fn on_focus(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
     let mut read = None;
     if !state.linked {
         read = attempt(env, "activity: read clipboard", |env| clipboard::read(env, this));
-        if let Some(Read::Text(text)) = &read
+        let text = match &read {
+            Some(Read::Text(text)) => Some(text.clone()),
+            // A link copied on the Mac arrives through the universal clipboard.
+            Some(Read::Skip(Outcome::Already(_))) => {
+                attempt(env, "activity: read clipboard text", |env| clipboard::text(env, this)).flatten()
+            }
+            _ => None,
+        };
+        if let Some(text) = text
             && is_pair_uri(text.trim())
         {
             // The single-use link isn't left around, or sent to the Mac.
