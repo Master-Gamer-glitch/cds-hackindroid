@@ -70,6 +70,30 @@ pub fn classes() -> Vec<Class> {
                 native("onLost", "(Landroid/net/Network;)V"),
             ],
         },
+        // Serves the image from the Mac that is on the clipboard (see src/android/provider.rs).
+        Class {
+            name: "org/hackindroid/cds/ClipProvider",
+            superclass: "android/content/ContentProvider",
+            interfaces: vec![],
+            load_library: Some(LIBRARY),
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![
+                native("onCreate", "()Z"),
+                native(
+                    "query",
+                    "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+                ),
+                native("getType", "(Landroid/net/Uri;)Ljava/lang/String;"),
+                native("insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;"),
+                native(
+                    "update",
+                    "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I",
+                ),
+                native("delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I"),
+                native("openFile", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;"),
+            ],
+        },
     ]
 }
 

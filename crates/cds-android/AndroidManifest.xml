@@ -48,6 +48,14 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- The image from the Mac on the clipboard. Not exported: the clipboard service grants
+             the app that pastes read access to the one URI. -->
+        <provider
+            android:name="org.hackindroid.cds.ClipProvider"
+            android:authorities="org.hackindroid.cds.clip"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <receiver
             android:name="org.hackindroid.cds.BootReceiver"
             android:exported="true">

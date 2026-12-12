@@ -5,6 +5,7 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod clip;
 pub mod core;
 pub mod launch;
 pub mod link;
