@@ -1,5 +1,6 @@
 [package]
 name = "xtask"
+description = "cargo xtask apk: builds, packs and signs the Android app, all in Rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,3 +8,6 @@ publish = false
 
 [dependencies]
 dexgen = { path = "../dexgen" }
+miniz_oxide = "0.9"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "std"] }
+sha2 = { version = "0.11", default-features = false }
