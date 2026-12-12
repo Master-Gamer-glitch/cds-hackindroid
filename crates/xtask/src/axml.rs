@@ -158,6 +158,7 @@ const FRAMEWORK_REFS: &[(&str, u32)] = &[
     ("style/Theme.Material.NoActionBar.Fullscreen", 0x0103022f),
     ("style/Theme.Material.Light.NoActionBar", 0x01030241),
     ("style/Theme.DeviceDefault.DayNight", 0x010302e3),
+    ("drawable/ic_menu_share", 0x01080052),
     ("drawable/sym_def_app_icon", 0x01080093),
     ("mipmap/sym_def_app_icon", 0x010d0000),
 ];
@@ -180,6 +181,12 @@ pub fn attrs() -> impl Iterator<Item = (&'static str, u32, (&'static str, Vec<(S
         };
         (name, id, kind)
     })
+}
+
+/// The framework resource table for tests: `type/name` and id.
+#[cfg(test)]
+pub fn framework_refs() -> &'static [(&'static str, u32)] {
+    FRAMEWORK_REFS
 }
 
 /// A parsed element. Attribute names keep their prefix (`android:name`).
