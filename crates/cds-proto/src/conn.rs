@@ -63,6 +63,17 @@ impl Sender {
         self.write_locked(&mut half, kind, &[], Some(deadline)).await
     }
 
+    /// Sends a Ping or Pong from its own task, so dropping `recv` (e.g. in a
+    /// `select!`) can't cut the write off halfway and leave the writer broken.
+    /// A failed write marks the writer broken; the dead-peer timer ends the
+    /// session.
+    fn spawn_control(&self, kind: u16, deadline: Instant) {
+        let s = self.clone();
+        tokio::spawn(async move {
+            let _ = s.try_send(kind, deadline).await;
+        });
+    }
+
     async fn write_locked(
         &self,
         half: &mut MutexGuard<'_, WriteHalf>,
@@ -238,7 +249,7 @@ impl Connection {
                 r = self.frames.next() => r?,
                 _ = sleep_until(ping_at) => {
                     self.next_ping = Instant::now() + PING_INTERVAL;
-                    self.sender.try_send(kind::PING, dead).await?;
+                    self.sender.spawn_control(kind::PING, dead);
                     continue;
                 }
                 _ = sleep_until(dead) => return Err(Error::Timeout),
@@ -249,7 +260,7 @@ impl Connection {
                 self.frames.buf.shrink_to(4096);
             }
             match env.kind {
-                kind::PING => self.sender.try_send(kind::PONG, self.last_rx + DEAD_TIMEOUT).await?,
+                kind::PING => self.sender.spawn_control(kind::PONG, self.last_rx + DEAD_TIMEOUT),
                 kind::PONG => {}
                 _ => return Ok(env),
             }
@@ -270,7 +281,7 @@ impl Connection {
                 let kind = u16::from_be_bytes([p[4], p[5]]);
                 p = &p[6..];
                 let want = total - 2;
-                self.partial.insert(Partial { kind, body: Vec::with_capacity(want), want })
+                self.partial.insert(Partial { kind, body: Vec::with_capacity(want.min(64 * 1024)), want })
             }
         };
         if part.body.len() + p.len() > part.want {
