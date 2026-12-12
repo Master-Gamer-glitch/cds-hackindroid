@@ -2,12 +2,16 @@
 //!
 //! See `PROTOCOL.md` for the wire format.
 
+mod conn;
 mod error;
+mod handshake;
 mod identity;
 mod message;
 mod pair;
 
+pub use conn::{Connection, DEAD_TIMEOUT, MAX_MESSAGE_LEN, PING_INTERVAL, Sender};
 pub use error::{Error, Result};
+pub use handshake::{Accepted, HANDSHAKE_TIMEOUT, accept, connect, pair};
 pub use identity::{Identity, PublicKey};
 pub use message::{Envelope, Hello, Message, Platform, kind};
 pub use pair::{
