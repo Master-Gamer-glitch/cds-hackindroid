@@ -281,7 +281,7 @@ impl Connection {
                 let kind = u16::from_be_bytes([p[4], p[5]]);
                 p = &p[6..];
                 let want = total - 2;
-                self.partial.insert(Partial { kind, body: Vec::with_capacity(want), want })
+                self.partial.insert(Partial { kind, body: Vec::with_capacity(want.min(64 * 1024)), want })
             }
         };
         if part.body.len() + p.len() > part.want {

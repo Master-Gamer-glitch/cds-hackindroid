@@ -136,15 +136,22 @@ fn der_time(unix: u64) -> Vec<u8> {
     }
 }
 
+/// A positive serial derived from the key, so it is unique per key.
+/// The first byte is forced into 0x01..0x7f so the DER INTEGER encoding is minimal.
+fn serial_from_spki(spki: &[u8]) -> Vec<u8> {
+    let mut serial = Sha256::digest(spki)[..16].to_vec();
+    serial[0] &= 0x7f;
+    serial[0] |= 0x01;
+    serial
+}
+
 /// A self-signed X.509 v3 certificate for `key`, valid for 30 years.
 fn self_signed_cert(key: &SigningKey, common_name: &str) -> Vec<u8> {
     let ecdsa_with_sha256 = seq(&[&der(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])]);
     let cn = der(0x06, &[0x55, 0x04, 0x03]);
     let name = seq(&[&der(0x31, &seq(&[&cn, &der(0x0c, common_name.as_bytes())]))]);
     let spki = key.verifying_key().to_public_key_der().expect("P-256 public key encodes").into_vec();
-    // A positive serial derived from the key, so it is unique per key.
-    let mut serial = Sha256::digest(&spki)[..16].to_vec();
-    serial[0] &= 0x7f;
+    let serial = serial_from_spki(&spki);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let validity = seq(&[&der_time(now - now % 86400), &der_time(now + 30 * 365 * 86400)]);
     let version = der(0xa0, &der(0x02, &[2]));
@@ -230,5 +237,25 @@ mod tests {
         Key::generate("other").save(&dir.join("k2.pem"), &c).unwrap();
         assert!(Key::read(&k, &c).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn serial_der_integer_is_minimal() {
+        // Many distinct inputs to exercise the serial derivation.
+        for i in 0u32..1024 {
+            let mut spki = vec![0u8; 64];
+            spki[..4].copy_from_slice(&i.to_le_bytes());
+            spki[4..8].copy_from_slice(&(i.wrapping_mul(0x9e37_79b9)).to_le_bytes());
+            spki[8..12].copy_from_slice(&(i ^ 0xa5a5_5a5a).to_le_bytes());
+            let serial = serial_from_spki(&spki);
+            assert_eq!(serial.len(), 16);
+            assert!(serial[0] != 0, "serial first byte must be nonzero (i={i})");
+            assert!(serial[0] < 0x80, "serial must be positive (i={i})");
+            // The DER INTEGER encoding must be minimal: 02 10 <serial> with no leading 0x00.
+            let enc = der(0x02, &serial);
+            assert_eq!(enc[0], 0x02);
+            assert_eq!(enc[1], 0x10);
+            assert_eq!(enc[2], serial[0]);
+        }
     }
 }
