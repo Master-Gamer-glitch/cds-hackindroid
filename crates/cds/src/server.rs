@@ -8,12 +8,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cds_proto::{Hello, Identity, PairUri, PairingOffer, Platform, PublicKey, Sender};
+use cds_proto::{Envelope, Hello, Identity, Message, PairUri, PairingOffer, Platform, PublicKey, Sender, kind};
 use log::{debug, info, warn};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::Notify;
 
+use crate::clipboard::{self, Clipboard, Recent};
 use crate::{bonjour, notify, store, system};
 
 /// The port cds listens on. If it is taken, any free port is used: phones find the
@@ -29,15 +30,19 @@ pub struct State {
     offer: Mutex<Option<Arc<PairingOffer>>>,
     connected: Mutex<HashMap<PublicKey, Link>>,
     next_id: AtomicU64,
+    /// `None` with `--no-clipboard`.
+    clipboard: Option<Clipboard>,
+    /// Clips sent or received lately.
+    clips: Mutex<Recent>,
 }
 
-/// A connected phone. `sender` is how later features reach it; `kick` ends the session.
-#[allow(dead_code)]
+/// A connected phone. `sender` is how features reach it; `kick` ends the session.
 struct Link {
     id: u64,
-    name: String,
     sender: Sender,
     kick: Arc<Notify>,
+    /// Its Hello lists [`clipboard::CAP`].
+    clipboard: bool,
 }
 
 pub fn ctl_path(dir: &std::path::Path) -> PathBuf {
@@ -46,7 +51,8 @@ pub fn ctl_path(dir: &std::path::Path) -> PathBuf {
 
 /// Binds everything, then runs until the process is stopped. `pair` opens a pairing
 /// offer at start and prints its QR code (for `cds pair` with no daemon running).
-pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>) -> io::Result<()> {
+/// `share_clipboard` false (`--no-clipboard`) leaves the clipboard alone.
+pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>, share_clipboard: bool) -> io::Result<()> {
     let ctl = bind_ctl(&dir).await?;
     let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await {
         Ok(l) => l,
@@ -59,13 +65,17 @@ pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>) -> io::Result<()> 
     let port = listener.local_addr()?.port();
     let me = store::identity(&dir)?;
     let name = system::computer_name();
+    let (clipboard, copies) = match share_clipboard {
+        true => Clipboard::start().map(|(c, rx)| (Some(c), Some(rx)))?,
+        false => (None, None),
+    };
     let st = Arc::new(State {
         peers: Mutex::new(store::peers(&dir)?),
         hello: Hello {
             name: name.clone(),
             platform: Platform::Mac,
             version: env!("CARGO_PKG_VERSION").into(),
-            caps: Vec::new(),
+            caps: clipboard.iter().map(|_| clipboard::CAP.to_string()).collect(),
         },
         dir,
         me,
@@ -73,6 +83,8 @@ pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>) -> io::Result<()> 
         offer: Mutex::new(None),
         connected: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(0),
+        clipboard,
+        clips: Mutex::new(Recent::new()),
     });
     let fingerprint = st.me.public().fingerprint();
     let _bonjour = bonjour::register(&name, "_cds._tcp", port, &[("id", &fingerprint)])
@@ -85,6 +97,15 @@ pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>) -> io::Result<()> 
         println!("{}", crate::pair_text(&uri, show));
     }
     tokio::spawn(control(st.clone(), ctl));
+    if let Some(mut copies) = copies {
+        let st = st.clone();
+        tokio::spawn(async move {
+            while let Some(clip) = copies.recv().await {
+                st.clips.lock().unwrap().seen(clip.id);
+                st.send_clip(Message::Clip(clip).to_envelope(), None);
+            }
+        });
+    }
     loop {
         let (stream, addr) = listener.accept().await?;
         let st = st.clone();
@@ -140,7 +161,8 @@ impl State {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let kick = Arc::new(Notify::new());
-        let link = Link { id, name: name.clone(), sender: acc.conn.sender(), kick: kick.clone() };
+        let wants_clips = acc.hello.caps.iter().any(|c| c == clipboard::CAP);
+        let link = Link { id, sender: acc.conn.sender(), kick: kick.clone(), clipboard: wants_clips };
         if let Some(old) = self.connected.lock().unwrap().insert(key, link) {
             old.kick.notify_one(); // the phone reconnected; the old session is dead
         }
@@ -148,6 +170,7 @@ impl State {
         let result = loop {
             tokio::select! {
                 r = conn.recv_envelope() => match r {
+                    Ok(env) if env.kind == kind::CLIP => self.clip_from(&name, key, env),
                     Ok(env) => debug!("{name:?}: message kind {:#06x}, {} bytes", env.kind, env.body.len()),
                     Err(e) => break e.to_string(),
                 },
@@ -160,6 +183,51 @@ impl State {
         }
         info!("{name:?} disconnected: {result}");
         Ok(())
+    }
+
+    /// A phone copied something: onto the Mac's clipboard (and so the iPhone's), and on
+    /// to the other phones.
+    fn clip_from(&self, name: &str, from: PublicKey, env: Envelope) {
+        let Some(clipboard) = &self.clipboard else { return };
+        let clip = match Message::decode(&env) {
+            Ok(Some(Message::Clip(clip))) => clip,
+            Ok(_) => return,
+            Err(e) => return debug!("{name:?}: bad clip: {e}"),
+        };
+        if self.clips.lock().unwrap().seen(clip.id) {
+            return debug!("{name:?}: clip {:016x} came back; dropped", clip.id);
+        }
+        let what = match &clip.content {
+            cds_proto::ClipContent::Text(t) => format!("text, {} bytes", t.len()),
+            cds_proto::ClipContent::Image { mime, data } => format!("{mime}, {} bytes", data.len()),
+            cds_proto::ClipContent::Other(n) => format!("content type {n}"),
+        };
+        debug!("{name:?}: clip ({what})");
+        clipboard.write(clip);
+        // Forwarded as received, so phones get content types the Mac doesn't know.
+        self.send_clip(env, Some(from));
+    }
+
+    /// Sends a clip to every connected phone that takes clips, but `except`.
+    fn send_clip(&self, env: Envelope, except: Option<PublicKey>) {
+        let to: Vec<Sender> = self
+            .connected
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, l)| l.clipboard && Some(**k) != except)
+            .map(|(_, l)| l.sender.clone())
+            .collect();
+        debug!("clip: {} bytes to {} phone(s)", env.body.len(), to.len());
+        let env = Arc::new(env);
+        for sender in to {
+            let env = env.clone();
+            tokio::spawn(async move {
+                if let Err(e) = sender.send_envelope(env.kind, &env.body).await {
+                    debug!("clip not sent: {e}");
+                }
+            });
+        }
     }
 
     fn add_peer(&self, key: PublicKey, name: &str) {

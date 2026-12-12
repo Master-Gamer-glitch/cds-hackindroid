@@ -1,6 +1,7 @@
 //! cds: Apple's cross-device services for Android, with the Mac as relay.
 
 mod bonjour;
+mod clipboard;
 mod notify;
 mod server;
 mod store;
@@ -22,17 +23,21 @@ usage: cds [command]
   unpair <name>   forget a paired phone (name or fingerprint from `cds devices`)
   --version       print the version
 
+  --no-clipboard  don't share the clipboard with phones (with no command, or with pair
+                  when it starts cds)
+
 RUST_LOG=debug for more detail.";
 
 fn main() -> ExitCode {
     init_log();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let share_clipboard = !args.iter().any(|a| a == "--no-clipboard");
+    let args: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--no-clipboard").collect();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     let result = match args.as_slice() {
-        [] => rt.block_on(run(None)),
-        ["pair"] => rt.block_on(pair(PairShow::Qr)),
-        ["pair", "--link"] => rt.block_on(pair(PairShow::QrAndLink)),
+        [] => rt.block_on(run(None, share_clipboard)),
+        ["pair"] => rt.block_on(pair(PairShow::Qr, share_clipboard)),
+        ["pair", "--link"] => rt.block_on(pair(PairShow::QrAndLink, share_clipboard)),
         ["devices"] => rt.block_on(devices()),
         ["unpair", which @ ..] if !which.is_empty() => rt.block_on(unpair(&which.join(" "))),
         ["--version" | "-V"] => {
@@ -65,20 +70,20 @@ pub enum PairShow {
     QrAndLink,
 }
 
-async fn run(pair: Option<PairShow>) -> io::Result<()> {
-    server::run(store::dir()?, pair).await
+async fn run(pair: Option<PairShow>, share_clipboard: bool) -> io::Result<()> {
+    server::run(store::dir()?, pair, share_clipboard).await
 }
 
 /// Asks the running daemon for a pairing code; without one, runs cds here with the
 /// pairing code open.
-async fn pair(show: PairShow) -> io::Result<()> {
+async fn pair(show: PairShow, share_clipboard: bool) -> io::Result<()> {
     let dir = store::dir()?;
     match server::request(&dir, "pair").await? {
         Some(uri) => {
             println!("{}", pair_text(&uri, show));
             Ok(())
         }
-        None => run(Some(show)).await,
+        None => run(Some(show), share_clipboard).await,
     }
 }
 
