@@ -4,6 +4,8 @@
 
 mod client;
 mod conn;
+#[cfg(feature = "mdns")]
+pub mod discovery;
 mod error;
 mod handshake;
 mod identity;
