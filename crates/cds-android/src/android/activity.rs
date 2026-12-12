@@ -15,8 +15,11 @@
 //! Pairing links come from the launching intent or, because a camera app may not open a
 //! custom-scheme link from a QR code, from the clipboard: each time the window gains focus
 //! (Android only lets the focused app read the clipboard) the activity reads the clipboard
-//! once, and if it holds a pairing link, takes it and clears the clip. With a link from the
-//! intent it finishes inside onCreate; otherwise it waits for focus to read the clipboard.
+//! once, and if it holds a pairing link, takes it and clears the clip. Any app can open such a
+//! link, so the activity first asks: "Pair with <name>?", with the code `cds pair` prints on
+//! the Mac and, if another Mac is paired, which one it replaces. Only Pair hands the link to
+//! the core; the activity finishes when the dialog closes. With no link from the intent it
+//! waits for focus to read the clipboard.
 //!
 //! The NativeActivity glue is written here directly (about what android-activity's
 //! native-activity backend does, minus its app thread, looper pipe and dependencies): every
@@ -29,18 +32,20 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 
 use jni::errors::Result;
 use jni::objects::{JObject, JObjectArray, JString};
+use jni::refs::Global;
 use jni::vm::JavaVM;
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str};
 
 use super::clipboard::{self, Read};
 use super::jni_util::{LogAndClear, attempt};
-use super::{app, logger, ui};
+use super::{app, logger, proxy, ui};
 use crate::clip::Outcome;
-use crate::core;
-use crate::launch::{PermissionFlow, is_pair_uri};
+use crate::launch::{CANCEL_BUTTON, PAIR_BUTTON, PairPrompt, PermissionFlow, is_pair_uri};
+use crate::{core, link, store};
 
 const CLIP_ACTIVITY: &str = "org.hackindroid.cds.ClipActivity";
 const SHARE_ACTIVITY: &str = "org.hackindroid.cds.ShareActivity";
@@ -123,8 +128,10 @@ enum Mode {
 struct State {
     mode: Mode,
     permission: PermissionFlow,
-    /// A pairing link was handed to the core (from the intent or the clipboard).
+    /// A pairing link came (from the intent or the clipboard): the clipboard isn't read again.
     linked: bool,
+    /// The "Pair with ...?" dialog, while it shows. It finishes the activity when it closes.
+    asking: Option<Global<JObject<'static>>>,
 }
 
 /// Entry point NativeActivity looks up after dlopening the library.
@@ -185,9 +192,8 @@ fn on_create(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
     }
     let uri = attempt(env, "activity: read intent", |env| intent_data(env, this)).flatten();
     if let Some(uri) = uri.filter(|u| is_pair_uri(u)) {
-        // The link shows "Pairing with ..." and the outcome as toasts.
-        core::on_pair_uri(uri);
         state.linked = true;
+        ask_to_pair(env, this, state, uri);
     }
     let _ = attempt(env, "activity: start service", app::start_service);
     let granted = attempt(env, "activity: check permission", |env| notifications_allowed(env, this));
@@ -199,7 +205,7 @@ fn on_create(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
         return Ok(());
     }
     state.permission.done();
-    if state.linked {
+    if state.linked && state.asking.is_none() {
         return finish(env, this);
     }
     // Finish once the window has focus and the clipboard has been looked at.
@@ -230,10 +236,10 @@ fn on_focus(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
         {
             // The single-use link isn't left around, or sent to the Mac.
             log::info!("activity: pairing link on the clipboard");
-            core::on_pair_uri(text.trim().to_string());
             let _ = attempt(env, "activity: clear clipboard", |env| clipboard::clear(env, this));
             state.linked = true;
             read = None;
+            ask_to_pair(env, this, state, text.trim().to_string());
         }
     }
     if state.permission.on_return() {
@@ -245,8 +251,10 @@ fn on_focus(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
             log::info!("activity: notifications not allowed");
         }
     }
-    if state.permission != PermissionFlow::Done {
-        return Ok(()); // focus came before the dialog showed
+    if state.permission != PermissionFlow::Done || state.asking.is_some() {
+        // Focus came before the permission dialog showed, or the pairing dialog is up (it
+        // finishes the activity when it closes).
+        return Ok(());
     }
     if !state.linked {
         if !app::files_dir().is_some_and(core::is_paired) {
@@ -301,10 +309,144 @@ unsafe extern "C" fn on_destroy(activity: *mut ANativeActivity) {
         // SAFETY: main thread; `instance` is ours, from Box::into_raw in onCreate.
         let a = unsafe { &mut *activity };
         if !a.instance.is_null() {
-            drop(unsafe { Box::from_raw(a.instance.cast::<State>()) });
+            let state = unsafe { Box::from_raw(a.instance.cast::<State>()) };
             a.instance = std::ptr::null_mut();
+            if let Some(dialog) = state.asking {
+                // Its window goes with the activity's; dismissing it also releases its listeners.
+                with_activity(activity, "activity: dismiss dialog", |env, _| {
+                    env.call_method(&dialog, jni_str!("dismiss"), jni_sig!("()V"), &[])?;
+                    Ok(())
+                });
+            }
         }
     }));
+}
+
+/// Asks "Pair with <name>?" for the pairing link `uri`. Pair hands the link to the core (which
+/// shows "Pairing with ..." and the outcome as toasts); either way the activity finishes when
+/// the dialog closes. A link that doesn't parse only gets a toast.
+fn ask_to_pair(env: &mut Env, this: &JObject, state: &mut State, uri: String) {
+    let parsed = match cds_proto::parse_pair_uri(&uri) {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!("activity: {e}");
+            let _ = attempt(env, "activity: toast", |env| ui::show(env, link::BAD_LINK));
+            return;
+        }
+    };
+    let current = app::files_dir().and_then(store::load_mac);
+    let prompt = PairPrompt::new(&parsed.name, &parsed.key, current.as_ref().map(|m| (&m.key, m.name.as_str())));
+    log::info!("activity: asking to pair with {:?} ({})", parsed.name, parsed.key.fingerprint());
+    match attempt(env, "activity: pairing dialog", |env| show_pair_dialog(env, this, &prompt, uri)) {
+        Some(dialog) => state.asking = Some(dialog),
+        // Without the dialog there is no pairing: the link is dropped.
+        None => {
+            let _ = attempt(env, "activity: toast", |env| ui::show(env, "Couldn't show the pairing question."));
+        }
+    }
+}
+
+/// Shows the dialog and returns it. Its listeners are proxies: Pair sends `uri` to the core;
+/// closing it any way (Pair, Cancel, Back) releases both proxies and finishes the activity.
+fn show_pair_dialog(env: &mut Env, this: &JObject, prompt: &PairPrompt, uri: String) -> Result<Global<JObject<'static>>> {
+    env.with_local_frame(32, |env| {
+        let uri = Mutex::new(Some(uri));
+        let on_click = env.find_class(jni_str!("android/content/DialogInterface$OnClickListener"))?;
+        let pair = proxy::proxy(env, &on_click, move |_env, _call| {
+            if let Some(uri) = uri.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                core::on_pair_uri(uri);
+            }
+            Ok(JObject::null())
+        })?;
+        let pair_ref = env.new_global_ref(&pair)?;
+        let activity = env.new_global_ref(this)?;
+        let on_dismiss = env.find_class(jni_str!("android/content/DialogInterface$OnDismissListener"))?;
+        let dismissed = proxy::proxy(env, &on_dismiss, move |env, call| {
+            proxy::release(env, call.proxy)?;
+            proxy::release(env, &pair_ref)?;
+            log::info!("activity: pairing dialog closed");
+            // The notification permission may have been granted meanwhile.
+            core::refresh_status();
+            env.call_method(&activity, jni_str!("finish"), jni_sig!("()V"), &[])?;
+            Ok(JObject::null())
+        });
+        let dismissed = match dismissed {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = proxy::release(env, &pair);
+                return Err(e);
+            }
+        };
+        let built = build_pair_dialog(env, this, prompt, &pair, &dismissed);
+        let dialog = match built {
+            Ok(d) => d,
+            Err(e) => {
+                super::jni_util::log_error(env, "activity: building the pairing dialog", e);
+                let _ = proxy::release(env, &pair);
+                let _ = proxy::release(env, &dismissed);
+                return Err(jni::errors::Error::NullPtr("no pairing dialog"));
+            }
+        };
+        env.new_global_ref(&dialog)
+    })
+}
+
+fn build_pair_dialog<'local>(
+    env: &mut Env<'local>,
+    this: &JObject,
+    prompt: &PairPrompt,
+    pair: &JObject,
+    dismissed: &JObject,
+) -> Result<JObject<'local>> {
+    let theme = dialog_theme(env, this)?;
+    let builder = env.new_object(
+        jni_str!("android/app/AlertDialog$Builder"),
+        jni_sig!("(Landroid/content/Context;I)V"),
+        &[this.into(), JValue::Int(theme)],
+    )?;
+    let title = env.new_string(&prompt.title)?;
+    let message = env.new_string(&prompt.message)?;
+    let pair_text = env.new_string(PAIR_BUTTON)?;
+    let cancel_text = env.new_string(CANCEL_BUTTON)?;
+    let text = jni_sig!("(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;");
+    env.call_method(&builder, jni_str!("setTitle"), &text, &[(&title).into()])?;
+    env.call_method(&builder, jni_str!("setMessage"), &text, &[(&message).into()])?;
+    let button = jni_sig!(
+        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;"
+    );
+    env.call_method(&builder, jni_str!("setPositiveButton"), &button, &[(&pair_text).into(), pair.into()])?;
+    // Cancel just closes the dialog.
+    env.call_method(&builder, jni_str!("setNegativeButton"), &button, &[(&cancel_text).into(), (&JObject::null()).into()])?;
+    env.call_method(
+        &builder,
+        jni_str!("setOnDismissListener"),
+        jni_sig!("(Landroid/content/DialogInterface$OnDismissListener;)Landroid/app/AlertDialog$Builder;"),
+        &[dismissed.into()],
+    )?;
+    let dialog = env.call_method(&builder, jni_str!("create"), jni_sig!("()Landroid/app/AlertDialog;"), &[])?.l()?;
+    // A stray tap on the transparent activity around it shouldn't answer; Back still cancels.
+    env.call_method(&dialog, jni_str!("setCanceledOnTouchOutside"), jni_sig!("(Z)V"), &[JValue::Bool(false)])?;
+    env.call_method(&dialog, jni_str!("show"), jni_sig!("()V"), &[])?;
+    Ok(dialog)
+}
+
+/// The device's alert dialog theme, light or dark as the system is (the activity's own theme
+/// is an old translucent one).
+fn dialog_theme(env: &mut Env, this: &JObject) -> Result<i32> {
+    let resources = env.call_method(this, jni_str!("getResources"), jni_sig!("()Landroid/content/res/Resources;"), &[])?.l()?;
+    let config = env
+        .call_method(&resources, jni_str!("getConfiguration"), jni_sig!("()Landroid/content/res/Configuration;"), &[])?
+        .l()?;
+    let ui_mode = env.get_field(&config, jni_str!("uiMode"), jni_sig!("I"))?.i()?;
+    // Configuration.UI_MODE_NIGHT_MASK, UI_MODE_NIGHT_YES
+    let night = ui_mode & 0x30 == 0x20;
+    let style = jni_str!("android/R$style");
+    let theme = if night {
+        env.get_static_field(style, jni_str!("Theme_DeviceDefault_Dialog_Alert"), jni_sig!("I"))?
+    } else {
+        env.get_static_field(style, jni_str!("Theme_DeviceDefault_Light_Dialog_Alert"), jni_sig!("I"))?
+    };
+    theme.i()
 }
 
 /// Input events must be consumed, or touching the window while it has focus ends in an ANR.

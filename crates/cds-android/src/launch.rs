@@ -1,7 +1,34 @@
 //! The activity's launch logic, kept free of JNI so it is testable on the host.
 //!
-//! The activity has no UI: it starts the service, asks for POST_NOTIFICATIONS once, hands a
-//! `cds://pair?...` link to the core, and finishes.
+//! The activity has no UI of its own: it starts the service, asks for POST_NOTIFICATIONS once,
+//! asks the user before it hands a `cds://pair?...` link to the core, and finishes.
+
+use cds_proto::PublicKey;
+
+/// The dialog shown before pairing: a link (from a QR code, any app, or the clipboard) must
+/// not change the paired Mac without the user's say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairPrompt {
+    pub title: String,
+    pub message: String,
+}
+
+pub const PAIR_BUTTON: &str = "Pair";
+pub const CANCEL_BUTTON: &str = "Cancel";
+
+impl PairPrompt {
+    /// For a link to the Mac `name` with key `key`; `current` is the Mac paired now, if any
+    /// (its key and name).
+    pub fn new(name: &str, key: &PublicKey, current: Option<(&PublicKey, &str)>) -> Self {
+        let mut message = format!("Check that the Mac shows the code {}.", key.pair_code());
+        if let Some((current_key, current_name)) = current
+            && current_key != key
+        {
+            message.push_str(&format!("\n\nThis replaces {current_name}."));
+        }
+        PairPrompt { title: format!("Pair with {name}?"), message }
+    }
+}
 
 /// Whether `uri` is a `cds://pair` link (scheme and host compared case-insensitively, as
 /// Android's intent filter does).
@@ -59,6 +86,20 @@ impl PermissionFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cds_proto::Identity;
+
+    #[test]
+    fn pair_prompt_shows_the_code_and_what_it_replaces() {
+        let (studio, old) = (Identity::generate().public(), Identity::generate().public());
+        let code = studio.pair_code();
+        let first = PairPrompt::new("Studio", &studio, None);
+        assert_eq!(first.title, "Pair with Studio?");
+        assert_eq!(first.message, format!("Check that the Mac shows the code {code}."));
+        // Pairing the same Mac again replaces nothing.
+        assert_eq!(PairPrompt::new("Studio", &studio, Some((&studio, "Studio"))), first);
+        let other = PairPrompt::new("Studio", &studio, Some((&old, "Office iMac")));
+        assert_eq!(other.message, format!("Check that the Mac shows the code {code}.\n\nThis replaces Office iMac."));
+    }
 
     #[test]
     fn pair_uris() {

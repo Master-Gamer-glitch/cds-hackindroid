@@ -27,6 +27,14 @@ impl PublicKey {
         s
     }
 
+    /// The code both sides show while pairing, so the user can check that the phone is about
+    /// to pair with the Mac in front of them: the fingerprint's first 6 hex digits, as two
+    /// groups of 3 ("701 937").
+    pub fn pair_code(&self) -> String {
+        let fp = self.fingerprint();
+        format!("{} {}", &fp[..3], &fp[3..6])
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -183,5 +191,6 @@ mod tests {
         assert_eq!(fp.len(), 16);
         assert!(fp.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_eq!(fp, k.fingerprint());
+        assert_eq!(k.pair_code(), format!("{} {}", &fp[..3], &fp[3..6]));
     }
 }
