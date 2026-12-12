@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 
-use cds_proto::{Identity, MAX_ADDRS, MAX_NAME_LEN, PublicKey};
+use cds_proto::{Identity, MAX_ADDRS, PublicKey};
 
 pub const IDENTITY_FILE: &str = "identity.key";
 /// Exists once a Mac is paired.
@@ -60,19 +60,7 @@ pub fn save_mac(dir: &Path, mac: &Mac) -> io::Result<()> {
     write_atomic(dir, PEER_FILE, format_mac(mac).as_bytes())
 }
 
-/// A name from the Mac's Hello, made safe to store and show: no control characters, at most
-/// [`MAX_NAME_LEN`] bytes. `None` if nothing is left.
-pub fn clean_name(name: &str) -> Option<String> {
-    let mut out = String::new();
-    for c in name.chars().filter(|c| !c.is_control()) {
-        if out.len() + c.len_utf8() > MAX_NAME_LEN {
-            break;
-        }
-        out.push(c);
-    }
-    let out = out.trim().to_string();
-    (!out.is_empty()).then_some(out)
-}
+pub use cds_proto::clean_name;
 
 fn format_mac(mac: &Mac) -> String {
     let mut s = format!("key {}\nname {}\n", mac.key, clean_name(&mac.name).unwrap_or_else(|| "Mac".into()));
@@ -134,13 +122,5 @@ pub(crate) mod tests {
         let a = identity(&dir).unwrap();
         assert_eq!(identity(&dir).unwrap().public(), a.public());
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn names_are_cleaned() {
-        assert_eq!(clean_name(" Studio\t"), Some("Studio".into()));
-        assert_eq!(clean_name("\n"), None);
-        let long = "é".repeat(40);
-        assert_eq!(clean_name(&long).unwrap().len(), 62);
     }
 }

@@ -20,5 +20,5 @@ pub use identity::{Identity, PublicKey};
 pub use message::{Clip, ClipContent, Envelope, Hello, MAX_CLIP_IMAGE, Message, Platform, kind};
 pub use pair::{
     MAX_ADDRS, MAX_NAME_LEN, MAX_PAIRING_FAILURES, MAX_URI_LEN, PAIRING_TTL, PairSecret, PairUri,
-    PairingOffer, build_pair_uri, parse_pair_uri,
+    PairingOffer, build_pair_uri, clean_name, parse_pair_uri,
 };

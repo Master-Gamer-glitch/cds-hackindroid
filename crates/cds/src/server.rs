@@ -248,7 +248,8 @@ impl State {
         drop(pass); // the handshake is over, whichever way it went
         let acc = acc?;
         let key = acc.conn.peer();
-        let name = acc.hello.name.clone();
+        // The phone picks its name: keep it to one short line before it goes anywhere.
+        let name = cds_proto::clean_name(&acc.hello.name).unwrap_or_else(|| "Android".into());
         if acc.new_pairing {
             *self.offer.lock().unwrap() = None;
             self.add_peer(key, &name);
