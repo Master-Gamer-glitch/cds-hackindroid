@@ -86,6 +86,8 @@ fn stub_classes() {
         "invoke-direct {v0}, Ljava/lang/Object;.<init>:()V",
         "iput-wide v1, v0, Lorg/hackindroid/cds/NativeHandler;.ptr:J",
         "access        : 0x0101 (PUBLIC NATIVE)",
+        "Superclass        : 'Landroid/net/ConnectivityManager$NetworkCallback;'",
+        "invoke-direct {v0}, Landroid/net/ConnectivityManager$NetworkCallback;.<init>:()V",
     ] {
         assert!(text.contains(want), "dexdump output lacks {want:?}:\n{text}");
     }

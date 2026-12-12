@@ -11,7 +11,7 @@ use cds_proto::{Envelope, Hello};
 
 use super::jni_util::{LogAndClear, attempt, log_error};
 use super::wifi::MulticastLock;
-use super::{app, ui};
+use super::{app, net, ui};
 use crate::core::{self, Session, Status, Stop};
 use crate::{link, store};
 
@@ -66,6 +66,7 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onCreate<'caller>(
             return Ok(());
         }
         core::start_work(run);
+        let _ = attempt(env, "CdsService: network callback", net::register);
         log::info!("service: created");
         Ok(())
     })
@@ -98,7 +99,8 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onDestroy<'caller>(
     mut env: EnvUnowned<'caller>,
     _this: JObject<'caller>,
 ) {
-    env.with_env(|_env| -> Result<()> {
+    env.with_env(|env| -> Result<()> {
+        let _ = attempt(env, "CdsService: network callback", net::unregister);
         core::stop_work();
         log::info!("service: destroyed");
         Ok(())

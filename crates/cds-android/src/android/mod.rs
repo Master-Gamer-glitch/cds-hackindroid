@@ -6,6 +6,7 @@ pub mod activity;
 pub mod app;
 pub mod jni_util;
 pub mod logger;
+pub mod net;
 pub mod proxy;
 pub mod receiver;
 pub mod service;

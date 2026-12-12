@@ -56,6 +56,20 @@ pub fn classes() -> Vec<Class> {
                 "(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;",
             )],
         },
+        // Default-network changes, so the link retries at once when a network comes up
+        // (ConnectivityManager.registerDefaultNetworkCallback).
+        Class {
+            name: "org/hackindroid/cds/NetworkCallback",
+            superclass: "android/net/ConnectivityManager$NetworkCallback",
+            interfaces: vec![],
+            load_library: Some(LIBRARY),
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![
+                native("onAvailable", "(Landroid/net/Network;)V"),
+                native("onLost", "(Landroid/net/Network;)V"),
+            ],
+        },
     ]
 }
 
