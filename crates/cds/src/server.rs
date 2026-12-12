@@ -262,8 +262,20 @@ impl State {
         let kick = Arc::new(Notify::new());
         let wants_clips = acc.hello.caps.iter().any(|c| c == clipboard::CAP);
         let link = Link { id, sender: acc.conn.sender(), kick: kick.clone(), clipboard: wants_clips };
-        if let Some(old) = self.connected.lock().unwrap().insert(key, link) {
-            old.kick.notify_one(); // the phone reconnected; the old session is dead
+        {
+            // Paired-ness was checked during the handshake, and `cds unpair` may have run
+            // since: check again with the peers locked, so an unpair either sees this session
+            // in `connected` and kicks it, or happens first and this session doesn't start.
+            // Lock order everywhere: peers, then connected.
+            let peers = self.peers.lock().unwrap();
+            let mut connected = self.connected.lock().unwrap();
+            if !peers.iter().any(|p| p.key == key) {
+                info!("{name:?} was unpaired during the handshake; closed");
+                return Ok(());
+            }
+            if let Some(old) = connected.insert(key, link) {
+                old.kick.notify_one(); // the phone reconnected; the old session is dead
+            }
         }
         let mut conn = acc.conn;
         let result = loop {
@@ -349,7 +361,6 @@ impl State {
         {
             warn!("can't save the paired phones: {e}");
         }
-        drop(peers);
         let mut connected = self.connected.lock().unwrap();
         for p in &gone {
             if let Some(link) = connected.remove(&p.key) {
