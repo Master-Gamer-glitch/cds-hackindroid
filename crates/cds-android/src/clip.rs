@@ -15,6 +15,7 @@ use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use cds_proto::{Clip, ClipContent, MAX_CLIP_IMAGE, Message, kind};
 use tokio::sync::broadcast::error::RecvError;
@@ -127,6 +128,21 @@ pub fn send(content: ClipContent) -> Outcome {
         }
     }));
     Outcome::Sent(mac)
+}
+
+/// How long [`send_soon`] waits for the Mac to connect.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(5);
+
+/// [`send`], but if the paired Mac isn't connected yet (the process may have just started),
+/// waits up to [`CONNECT_WAIT`] for it first. `done` gets the outcome on the core thread.
+pub fn send_soon(content: ClipContent, done: impl FnOnce(Outcome) + Send + 'static) {
+    drop(core::spawn(async move {
+        if core::session().is_none() && core::status() != Status::NotPaired {
+            let mut session = core::watch_session();
+            let _ = tokio::time::timeout(CONNECT_WAIT, session.wait_for(Option::is_some)).await;
+        }
+        done(send(content));
+    }));
 }
 
 /// The outcome for a clip that came from the Mac: the Mac already has it.

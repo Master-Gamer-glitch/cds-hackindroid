@@ -213,8 +213,9 @@ fn image(env: &mut Env, context: &JObject, uri: &JObject, mime: Option<String>) 
     Ok(Read::Image { mime, fd })
 }
 
-/// Sends what [`read`] found. `done` gets the outcome: at once, or for an
-/// image once it is read, on a short-lived thread (it may be large, or slow to come).
+/// Sends what [`read`] found (see [`clip::send_soon`]). `done` gets the outcome, on this
+/// thread or the core thread. An image is read first on a short-lived thread (it may be
+/// large, or slow to come).
 pub fn submit(read: Read, done: impl FnOnce(Outcome) + Send + 'static) {
     let done = move |outcome: Outcome| {
         log::info!("clipboard: {outcome:?}");
@@ -222,11 +223,14 @@ pub fn submit(read: Read, done: impl FnOnce(Outcome) + Send + 'static) {
     };
     match read {
         Read::Skip(outcome) => done(outcome),
-        Read::Text(text) => done(clip::send(ClipContent::Text(text))),
+        Read::Text(text) => clip::send_soon(ClipContent::Text(text), done),
         Read::Image { mime, fd } => {
             let spawned = std::thread::Builder::new()
                 .name("cds-clip-read".into())
-                .spawn(move || done(read_image(mime, fd)));
+                .spawn(move || match read_image(mime, fd) {
+                    Ok(content) => clip::send_soon(content, done),
+                    Err(outcome) => done(outcome),
+                });
             if let Err(e) = spawned {
                 log::error!("clipboard: can't start a thread to read the image: {e}");
             }
@@ -234,27 +238,27 @@ pub fn submit(read: Read, done: impl FnOnce(Outcome) + Send + 'static) {
     }
 }
 
-fn read_image(mime: String, fd: OwnedFd) -> Outcome {
+fn read_image(mime: String, fd: OwnedFd) -> std::result::Result<ClipContent, Outcome> {
     let mut file = File::from(fd);
     let mut data = Vec::new();
     if let Ok(meta) = file.metadata()
         && meta.is_file()
     {
         if meta.len() > MAX_CLIP_IMAGE as u64 {
-            return Outcome::TooBig;
+            return Err(Outcome::TooBig);
         }
         data.reserve_exact(meta.len() as usize);
     }
     if let Err(e) = (&mut file).take(MAX_CLIP_IMAGE as u64 + 1).read_to_end(&mut data) {
         log::warn!("clipboard: reading the image: {e}");
-        return Outcome::Failed;
+        return Err(Outcome::Failed);
     }
     if data.len() > MAX_CLIP_IMAGE {
-        return Outcome::TooBig;
+        return Err(Outcome::TooBig);
     }
     // Shares may say only image/*; the bytes say what it is.
     let mime = clip::sniff_image(&data).map_or(mime, String::from);
-    clip::send(ClipContent::Image { mime, data })
+    Ok(ClipContent::Image { mime, data })
 }
 
 /// Shows the outcome as a toast (from any thread).

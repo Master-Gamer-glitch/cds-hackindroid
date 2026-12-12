@@ -88,6 +88,12 @@ pub fn init(env: &mut Env, context: &JObject) -> Result<&'static App> {
     // global refs would just be deleted here.
     let app = APP.get_or_init(move || app);
     core::start();
+    // Until the link runs, the status says who is paired (the clipboard's messages name the Mac).
+    if core::status() == core::Status::NotPaired
+        && let Some(mac) = store::load_mac(app.files_dir())
+    {
+        core::set_status(core::Status::Waiting(mac.name));
+    }
     log::info!("app: initialized");
     Ok(app)
 }
