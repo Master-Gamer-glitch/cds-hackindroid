@@ -293,3 +293,43 @@ async fn closed_peer_is_reported() {
     drop(srv);
     assert!(matches!(cli.recv().await, Err(Error::Closed)));
 }
+
+#[tokio::test]
+async fn reconnect_helper_tries_addresses_until_one_works() {
+    let (mac, phone) = (Identity::generate(), Identity::generate());
+    let (mac_key, phone_key) = (mac.public(), phone.public());
+    // A port with nothing listening, then the real one, which starts late.
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let server = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let l = TcpListener::bind(addr).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        accept(s, &mac, h("Mac", Platform::Mac), |k| *k == phone_key, None).await.unwrap()
+    };
+    let mut backoff = Backoff::new(Duration::from_millis(50), Duration::from_millis(200));
+    let addrs = [dead, addr];
+    let client = reconnect(&addrs, &phone, &mac_key, h("Tab", Platform::Android), &mut backoff);
+    let (srv, (cli, mh)) = tokio::join!(server, client);
+    assert_eq!(srv.conn.peer(), phone_key);
+    assert_eq!((cli.peer(), mh.name.as_str()), (mac_key, "Mac"));
+}
+
+#[tokio::test]
+async fn pair_any_over_tcp() {
+    let (mac, phone) = (Identity::generate(), Identity::generate());
+    let offer = PairingOffer::new(PAIRING_TTL);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut uri = invite(&mac, &offer);
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    uri.addrs = vec![dead, l.local_addr().unwrap()];
+    let server = async {
+        let (s, _) = l.accept().await.unwrap();
+        accept(s, &mac, h("Mac", Platform::Mac), |_| false, Some(&offer)).await.unwrap()
+    };
+    let (srv, cli) = tokio::join!(server, pair_any(&uri, &phone, h("Tab", Platform::Android)));
+    assert!(srv.new_pairing);
+    assert_eq!(cli.unwrap().0.peer(), mac.public());
+}

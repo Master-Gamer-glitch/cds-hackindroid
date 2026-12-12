@@ -2,6 +2,7 @@
 //!
 //! See `PROTOCOL.md` for the wire format.
 
+mod client;
 mod conn;
 mod error;
 mod handshake;
@@ -9,6 +10,7 @@ mod identity;
 mod message;
 mod pair;
 
+pub use client::{Backoff, CONNECT_TIMEOUT, connect_any, pair_any, reconnect};
 pub use conn::{Connection, DEAD_TIMEOUT, MAX_MESSAGE_LEN, PING_INTERVAL, Sender};
 pub use error::{Error, Result};
 pub use handshake::{Accepted, HANDSHAKE_TIMEOUT, accept, connect, pair};
