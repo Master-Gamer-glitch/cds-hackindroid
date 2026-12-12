@@ -106,6 +106,17 @@ pub fn classes() -> Vec<Class> {
             constructors: vec![],
             methods: vec![],
         },
+        // The share target (Share > cds): sends shared text or an image to the Mac's
+        // clipboard. Exported, unlike ClipActivity, and only ever handles ACTION_SEND.
+        Class {
+            name: "org/hackindroid/cds/ShareActivity",
+            superclass: "android/app/NativeActivity",
+            interfaces: vec![],
+            load_library: None,
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![],
+        },
         // The "Send clipboard" Quick Settings tile.
         Class {
             name: "org/hackindroid/cds/ClipTile",

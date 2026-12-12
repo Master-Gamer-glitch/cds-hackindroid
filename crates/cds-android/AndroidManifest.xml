@@ -55,6 +55,23 @@
             <meta-data android:name="android.app.lib_name" android:value="cds_android" />
         </activity>
 
+        <!-- Share > cds: sends shared text or an image to the Mac's clipboard, finishes. -->
+        <activity
+            android:name="org.hackindroid.cds.ShareActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            <meta-data android:name="android.app.lib_name" android:value="cds_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name="org.hackindroid.cds.CdsService"
             android:exported="false"

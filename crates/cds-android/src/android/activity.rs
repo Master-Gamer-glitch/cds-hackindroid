@@ -8,6 +8,8 @@
 //! "Send clipboard" tile and notification action): it waits for window focus, sends the
 //! clipboard to the Mac (see clipboard.rs), shows the outcome and finishes. Which one runs is
 //! told by the component's class, not the intent, so other apps can't pick the mode.
+//! `ShareActivity`, another subclass, is the "Share > cds" target: it sends the shared text or
+//! image to the Mac from onCreate and finishes.
 //! The launcher also sends the clipboard when it gets focus, if the Mac doesn't have it yet.
 //!
 //! Pairing links come from the launching intent or, because a camera app may not open a
@@ -41,6 +43,7 @@ use crate::core;
 use crate::launch::{PermissionFlow, is_pair_uri};
 
 const CLIP_ACTIVITY: &str = "org.hackindroid.cds.ClipActivity";
+const SHARE_ACTIVITY: &str = "org.hackindroid.cds.ShareActivity";
 
 const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
 const PERMISSION_REQUEST: i32 = 1;
@@ -111,6 +114,8 @@ enum Mode {
     Launcher,
     /// ClipActivity: send the clipboard and finish.
     Clipboard,
+    /// ShareActivity: send what was shared (ACTION_SEND) and finish.
+    Share,
 }
 
 /// Per-activity state, boxed in `ANativeActivity.instance`.
@@ -161,6 +166,19 @@ fn on_create(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
         // this activity is done, but the next send then works.
         if app::files_dir().is_some_and(core::is_paired) {
             let _ = attempt(env, "activity: start service", app::start_service);
+        }
+        if state.mode == Mode::Share {
+            // A share needs no focus: the content comes with the intent.
+            let read = attempt(env, "activity: read share", |env| {
+                let intent =
+                    env.call_method(this, jni_str!("getIntent"), jni_sig!("()Landroid/content/Intent;"), &[])?.l()?;
+                if intent.is_null() {
+                    return Ok(Read::Skip(Outcome::Empty));
+                }
+                clipboard::read_share(env, this, &intent)
+            });
+            clipboard::submit(read.unwrap_or(Read::Skip(Outcome::Failed)), |outcome| clipboard::tell(&outcome));
+            return finish(env, this);
         }
         // Wait for window focus to read the clipboard.
         return Ok(());
@@ -246,6 +264,7 @@ fn mode(env: &mut Env, this: &JObject) -> Result<Mode> {
     let class = env.call_method(&component, jni_str!("getClassName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
     Ok(match clipboard::to_string(env, &class)?.as_deref() {
         Some(CLIP_ACTIVITY) => Mode::Clipboard,
+        Some(SHARE_ACTIVITY) => Mode::Share,
         _ => Mode::Launcher,
     })
 }

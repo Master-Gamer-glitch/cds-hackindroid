@@ -1,4 +1,4 @@
-//! The system clipboard: puts clips from the Mac on it, and reads it for the Mac.
+//! The system clipboard: puts clips from the Mac on it, and reads it (or a share) for the Mac.
 //!
 //! A clip from the Mac carries its id in the ClipDescription extras, so it is recognized and
 //! not sent back even after the process restarts; images from the Mac are served by
@@ -29,6 +29,9 @@ const LABEL: &str = "cds";
 const EXTRA_CLIP_ID: &str = "org.hackindroid.cds.CLIP_ID";
 // android.content.ClipDescription.EXTRA_IS_SENSITIVE
 const EXTRA_IS_SENSITIVE: &str = "android.content.extra.IS_SENSITIVE";
+const ACTION_SEND: &str = "android.intent.action.SEND";
+const EXTRA_TEXT: &str = "android.intent.extra.TEXT";
+const EXTRA_STREAM: &str = "android.intent.extra.STREAM";
 // android.content.Intent flags
 const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
 const FLAG_ACTIVITY_NO_ANIMATION: i32 = 0x0001_0000;
@@ -189,6 +192,38 @@ pub fn read(env: &mut Env, context: &JObject) -> Result<Read> {
     })
 }
 
+/// Reads what an `ACTION_SEND` share carries: text, or an image.
+pub fn read_share(env: &mut Env, context: &JObject, intent: &JObject) -> Result<Read> {
+    env.with_local_frame(16, |env| {
+        let action = env.call_method(intent, jni_str!("getAction"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if to_string(env, &action)?.as_deref() != Some(ACTION_SEND) {
+            return Ok(Read::Skip(Outcome::Unsupported));
+        }
+        let ty = env.call_method(intent, jni_str!("getType"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        let ty = to_string(env, &ty)?.unwrap_or_default();
+        if ty.starts_with("image/") {
+            let key = env.new_string(EXTRA_STREAM)?;
+            let uri = env
+                .call_method(intent, jni_str!("getParcelableExtra"), jni_sig!("(Ljava/lang/String;)Landroid/os/Parcelable;"), &[
+                    (&key).into(),
+                ])?
+                .l()?;
+            if uri.is_null() || !env.is_instance_of(&uri, jni_str!("android/net/Uri"))? {
+                return Ok(Read::Skip(Outcome::Empty));
+            }
+            let mime = content_type(env, context, &uri)?.or(Some(ty));
+            return image(env, context, &uri, mime);
+        }
+        let key = env.new_string(EXTRA_TEXT)?;
+        let text = env
+            .call_method(intent, jni_str!("getCharSequenceExtra"), jni_sig!("(Ljava/lang/String;)Ljava/lang/CharSequence;"), &[
+                (&key).into(),
+            ])?
+            .l()?;
+        Ok(to_string(env, &text)?.map_or(Read::Skip(Outcome::Unsupported), Read::Text))
+    })
+}
+
 /// Opens an image URI for reading; anything that isn't an image is skipped.
 fn image(env: &mut Env, context: &JObject, uri: &JObject, mime: Option<String>) -> Result<Read> {
     let Some(mime) = mime.filter(|m| m.starts_with("image/")) else {
@@ -213,9 +248,9 @@ fn image(env: &mut Env, context: &JObject, uri: &JObject, mime: Option<String>) 
     Ok(Read::Image { mime, fd })
 }
 
-/// Sends what [`read`] found (see [`clip::send_soon`]). `done` gets the outcome, on this
-/// thread or the core thread. An image is read first on a short-lived thread (it may be
-/// large, or slow to come).
+/// Sends what [`read`] or [`read_share`] found (see [`clip::send_soon`]). `done` gets the
+/// outcome, on this thread or the core thread. An image is read first on a short-lived thread
+/// (it may be large, or slow to come).
 pub fn submit(read: Read, done: impl FnOnce(Outcome) + Send + 'static) {
     let done = move |outcome: Outcome| {
         log::info!("clipboard: {outcome:?}");
