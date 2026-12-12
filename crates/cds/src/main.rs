@@ -16,6 +16,8 @@ usage: cds [command]
 
   (none)          run cds (keep it running)
   pair            show a QR code to pair a phone; scan it with the phone's camera
+  pair --link     also print the pairing link as text, to copy to the phone (cds reads
+                  it from the clipboard when opened) or for testing
   devices         list paired phones
   unpair <name>   forget a paired phone (name or fingerprint from `cds devices`)
   --version       print the version
@@ -28,8 +30,9 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     let result = match args.as_slice() {
-        [] => rt.block_on(run(false)),
-        ["pair"] => rt.block_on(pair()),
+        [] => rt.block_on(run(None)),
+        ["pair"] => rt.block_on(pair(PairShow::Qr)),
+        ["pair", "--link"] => rt.block_on(pair(PairShow::QrAndLink)),
         ["devices"] => rt.block_on(devices()),
         ["unpair", which @ ..] if !which.is_empty() => rt.block_on(unpair(&which.join(" "))),
         ["--version" | "-V"] => {
@@ -54,20 +57,28 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(pair: bool) -> io::Result<()> {
+/// How `cds pair` shows the pairing code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairShow {
+    Qr,
+    /// The QR code and the link as text.
+    QrAndLink,
+}
+
+async fn run(pair: Option<PairShow>) -> io::Result<()> {
     server::run(store::dir()?, pair).await
 }
 
 /// Asks the running daemon for a pairing code; without one, runs cds here with the
 /// pairing code open.
-async fn pair() -> io::Result<()> {
+async fn pair(show: PairShow) -> io::Result<()> {
     let dir = store::dir()?;
     match server::request(&dir, "pair").await? {
         Some(uri) => {
-            println!("{}", pair_text(&uri));
+            println!("{}", pair_text(&uri, show));
             Ok(())
         }
-        None => run(true).await,
+        None => run(Some(show)).await,
     }
 }
 
@@ -98,13 +109,19 @@ async fn unpair(which: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The QR code and what to do with it.
-pub fn pair_text(uri: &str) -> String {
+/// The QR code (and with [`PairShow::QrAndLink`] the link) and what to do with it.
+pub fn pair_text(uri: &str, show: PairShow) -> String {
     let qr = qrcode::QrCode::new(uri.as_bytes())
         .map(|c| c.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build())
         .unwrap_or_else(|e| format!("(can't draw the QR code: {e})"));
+    let link = match show {
+        PairShow::Qr => String::new(),
+        PairShow::QrAndLink => format!(
+            "\n{uri}\n\nOr copy this link to the phone and open cds: it takes the link from the clipboard.\n"
+        ),
+    };
     format!(
-        "{qr}\nScan this with the Android phone's camera and open the link in cds.\n\
+        "{qr}{link}\nScan this with the Android phone's camera and open the link in cds.\n\
          The code works once, for 10 minutes. Keep cds running.\n"
     )
 }

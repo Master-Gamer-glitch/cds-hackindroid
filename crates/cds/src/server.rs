@@ -46,7 +46,7 @@ pub fn ctl_path(dir: &std::path::Path) -> PathBuf {
 
 /// Binds everything, then runs until the process is stopped. `pair` opens a pairing
 /// offer at start and prints its QR code (for `cds pair` with no daemon running).
-pub async fn run(dir: PathBuf, pair: bool) -> io::Result<()> {
+pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>) -> io::Result<()> {
     let ctl = bind_ctl(&dir).await?;
     let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await {
         Ok(l) => l,
@@ -80,9 +80,9 @@ pub async fn run(dir: PathBuf, pair: bool) -> io::Result<()> {
         .ok();
     info!("cds {} listening on port {port} as {name:?} ({fingerprint})", env!("CARGO_PKG_VERSION"));
 
-    if pair {
+    if let Some(show) = pair {
         let uri = st.open_offer()?;
-        println!("{}", crate::pair_text(&uri));
+        println!("{}", crate::pair_text(&uri, show));
     }
     tokio::spawn(control(st.clone(), ctl));
     loop {

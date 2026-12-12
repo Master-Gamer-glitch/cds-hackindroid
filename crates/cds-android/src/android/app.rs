@@ -14,14 +14,16 @@ use jni::sys::{JNI_VERSION_1_6, jint};
 use jni::vm::JavaVM;
 use jni::{Env, jni_sig, jni_str};
 
+use super::jni_util::attempt;
 use super::logger;
-use crate::core;
+use crate::{core, store};
 
 pub struct App {
     context: Global<JObject<'static>>,
     loader: Global<JClassLoader<'static>>,
     native_handler: Global<JClass<'static>>,
     files_dir: PathBuf,
+    device_name: String,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -72,11 +74,15 @@ pub fn init(env: &mut Env, context: &JObject) -> Result<&'static App> {
             .call_method(&dir, jni_str!("getAbsolutePath"), jni_sig!("()Ljava/lang/String;"), &[])?
             .l()?;
         let files_dir = env.cast_local::<JString>(path)?.try_to_string(env)?;
+        let device_name = attempt(env, "app: device name", |env| device_name(env, &ctx))
+            .and_then(|n| store::clean_name(&n))
+            .unwrap_or_else(|| "Android".into());
         Ok(App {
             context: env.new_global_ref(&ctx)?,
             loader: env.new_global_ref(&loader)?,
             native_handler: env.new_global_ref(&native_handler)?,
             files_dir: files_dir.into(),
+            device_name,
         })
     })?;
     // All callers are on the main thread, so there is no race; if there were, the loser's
@@ -111,6 +117,38 @@ impl App {
     pub fn files_dir(&self) -> &Path {
         &self.files_dir
     }
+
+    /// The name the user gave the device (Settings, About), else its model, as of start.
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+}
+
+/// `Settings.Global` `device_name`, else `Build.MODEL`.
+fn device_name(env: &mut Env, context: &JObject) -> Result<String> {
+    let resolver = env
+        .call_method(context, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?
+        .l()?;
+    let key = env.new_string("device_name")?;
+    let name = env
+        .call_static_method(
+            jni_str!("android/provider/Settings$Global"),
+            jni_str!("getString"),
+            jni_sig!("(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;"),
+            &[(&resolver).into(), (&key).into()],
+        )?
+        .l()?;
+    if !name.is_null() {
+        let name = env.cast_local::<JString>(name)?.try_to_string(env)?;
+        if !name.trim().is_empty() {
+            return Ok(name);
+        }
+    }
+    let model = env.get_static_field(jni_str!("android/os/Build"), jni_str!("MODEL"), jni_sig!("Ljava/lang/String;"))?.l()?;
+    if model.is_null() {
+        return Ok(String::new());
+    }
+    env.cast_local::<JString>(model)?.try_to_string(env)
 }
 
 /// The app's private files dir, once [`init`] has run.

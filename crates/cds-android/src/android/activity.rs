@@ -2,17 +2,22 @@
 //! `ANativeActivity_onCreate` (manifest meta-data `android.app.lib_name` = `cds_android`).
 //!
 //! It has no UI yet. It starts the service, hands a `cds://pair?...` link to the core, asks for
-//! POST_NOTIFICATIONS once, shows a toast and finishes. When nothing needs asking it finishes
-//! inside onCreate, so its (black) window never shows.
+//! POST_NOTIFICATIONS once, shows a toast and finishes. Its window is transparent.
+//!
+//! Pairing links come from the launching intent or, because a camera app may not open a
+//! custom-scheme link from a QR code, from the clipboard: each time the window gains focus
+//! (Android only lets the focused app read the clipboard) the activity reads the clipboard
+//! once, and if it holds a pairing link, takes it and clears the clip. With a link from the
+//! intent it finishes inside onCreate; otherwise it waits for focus to read the clipboard.
 //!
 //! The NativeActivity glue is written here directly (about what android-activity's
 //! native-activity backend does, minus its app thread, looper pipe and dependencies): every
 //! callback runs on the main thread with `activity.env`, which is valid there.
 //!
 //! NativeActivity has no onNewIntent callback, so a pairing link that arrives while the
-//! activity is still up (only possible while the permission dialog shows) is not seen. With
-//! launchMode singleTask and the activity finishing at once, links otherwise always arrive
-//! through onCreate.
+//! activity is still up (while the permission dialog shows, or while it waits for focus behind
+//! the lock screen) is not seen. With launchMode singleTask and the activity finishing at
+//! once, links otherwise always arrive through onCreate.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -22,16 +27,13 @@ use jni::objects::{JObject, JObjectArray, JString};
 use jni::vm::JavaVM;
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str};
 
-use super::app;
 use super::jni_util::{LogAndClear, attempt};
-use super::logger;
+use super::{app, logger, ui};
 use crate::core;
 use crate::launch::{PermissionFlow, is_pair_uri};
 
 const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
 const PERMISSION_REQUEST: i32 = 1;
-// android.widget.Toast.LENGTH_SHORT
-const LENGTH_SHORT: i32 = 0;
 
 /// `ANativeActivity` from the NDK's android/native_activity.h.
 #[repr(C)]
@@ -95,6 +97,8 @@ unsafe extern "C" {
 #[derive(Default)]
 struct State {
     permission: PermissionFlow,
+    /// A pairing link was handed to the core (from the intent or the clipboard).
+    linked: bool,
 }
 
 /// Entry point NativeActivity looks up after dlopening the library.
@@ -116,7 +120,6 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
         unsafe { JavaVM::from_raw(a.vm) };
         // SAFETY: `callbacks` points at the framework's zeroed callback table.
         let cb = unsafe { &mut *a.callbacks };
-        cb.on_resume = Some(on_resume);
         cb.on_pause = Some(on_pause);
         cb.on_destroy = Some(on_destroy);
         cb.on_window_focus_changed = Some(on_window_focus_changed);
@@ -131,28 +134,58 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
 fn on_create(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
     app::init(env, this)?;
     let uri = attempt(env, "activity: read intent", |env| intent_data(env, this)).flatten();
-    let pairing = uri.as_deref().is_some_and(is_pair_uri);
-    if pairing {
-        core::on_pair_uri(uri.unwrap_or_default());
+    if let Some(uri) = uri.filter(|u| is_pair_uri(u)) {
+        // The link shows "Pairing with ..." and the outcome as toasts.
+        core::on_pair_uri(uri);
+        state.linked = true;
     }
     let _ = attempt(env, "activity: start service", app::start_service);
     let granted = attempt(env, "activity: check permission", |env| notifications_allowed(env, this));
-    let message = if pairing {
-        "cds: pairing link received"
-    } else if app::files_dir().is_some_and(core::is_paired) {
-        "cds is running"
-    } else {
-        "cds is running, not paired yet"
-    };
-    let _ = attempt(env, "activity: toast", |env| toast(env, message));
     if granted == Some(false)
         && attempt(env, "activity: request permission", |env| request_notifications(env, this)).is_some()
     {
-        // Finish once the dialog closes (see on_resume / on_window_focus_changed).
+        // Finish once the dialog closes (see on_window_focus_changed).
         state.permission.asked();
         return Ok(());
     }
     state.permission.done();
+    if state.linked {
+        return finish(env, this);
+    }
+    // Finish once the window has focus and the clipboard has been looked at.
+    Ok(())
+}
+
+/// The window gained focus: look at the clipboard once, then finish unless the permission
+/// dialog is still to come.
+fn on_focus(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
+    if !state.linked
+        && let Some(uri) = attempt(env, "activity: read clipboard", |env| clipboard_pair_uri(env, this)).flatten()
+    {
+        log::info!("activity: pairing link on the clipboard");
+        core::on_pair_uri(uri);
+        state.linked = true;
+    }
+    if state.permission.on_return() {
+        if attempt(env, "activity: check permission", |env| notifications_allowed(env, this)) == Some(true) {
+            log::info!("activity: notifications allowed");
+            // The service may have posted its notification while it wasn't allowed to show.
+            core::refresh_status();
+        } else {
+            log::info!("activity: notifications not allowed");
+        }
+    }
+    if state.permission != PermissionFlow::Done {
+        return Ok(()); // focus came before the dialog showed
+    }
+    if !state.linked {
+        let message = if app::files_dir().is_some_and(core::is_paired) {
+            "cds is running"
+        } else {
+            "cds is running, not paired yet. Run cds pair on the Mac."
+        };
+        let _ = attempt(env, "activity: toast", |env| ui::show(env, message));
+    }
     finish(env, this)
 }
 
@@ -164,36 +197,15 @@ unsafe extern "C" fn on_pause(activity: *mut ANativeActivity) {
     }));
 }
 
-unsafe extern "C" fn on_resume(activity: *mut ANativeActivity) {
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe { returned(activity) }));
-}
-
 unsafe extern "C" fn on_window_focus_changed(activity: *mut ANativeActivity, has_focus: c_int) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if has_focus != 0 {
-            unsafe { returned(activity) };
-        } else if let Some(state) = unsafe { state(activity) } {
+        let Some(state) = (unsafe { state(activity) }) else { return };
+        if has_focus == 0 {
             state.permission.on_leave();
+            return;
         }
+        with_activity(activity, "activity: focus", |env, this| on_focus(env, this, state));
     }));
-}
-
-/// The activity is back in front; if that's after the permission dialog, check and finish.
-unsafe fn returned(activity: *mut ANativeActivity) {
-    let Some(state) = (unsafe { state(activity) }) else { return };
-    if !state.permission.on_return() {
-        return;
-    }
-    with_activity(activity, "activity: after permission", |env, this| {
-        if attempt(env, "activity: check permission", |env| notifications_allowed(env, this)) == Some(true) {
-            log::info!("activity: notifications allowed");
-            // The service may have posted its notification while it wasn't allowed to show.
-            core::refresh_status();
-        } else {
-            log::info!("activity: notifications not allowed");
-        }
-        finish(env, this)
-    });
 }
 
 unsafe extern "C" fn on_destroy(activity: *mut ANativeActivity) {
@@ -297,19 +309,42 @@ fn request_notifications(env: &mut Env, this: &JObject) -> Result<()> {
     Ok(())
 }
 
-fn toast(env: &mut Env, text: &str) -> Result<()> {
-    let app = app::get().ok_or(jni::errors::Error::NullPtr("app not initialized"))?;
-    let text = env.new_string(text)?;
-    let toast = env
-        .call_static_method(
-            jni_str!("android/widget/Toast"),
-            jni_str!("makeText"),
-            jni_sig!("(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"),
-            &[app.context().into(), (&text).into(), JValue::Int(LENGTH_SHORT)],
-        )?
+/// The clipboard's first item, if it is a pairing link; the clip is then cleared so the
+/// single-use link isn't left around or used twice. The clip's text is never logged.
+fn clipboard_pair_uri(env: &mut Env, this: &JObject) -> Result<Option<String>> {
+    let name = env.new_string("clipboard")?;
+    let clipboard = env
+        .call_method(this, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[
+            (&name).into(),
+        ])?
         .l()?;
-    env.call_method(&toast, jni_str!("show"), jni_sig!("()V"), &[])?;
-    Ok(())
+    if clipboard.is_null() {
+        return Ok(None);
+    }
+    let clip =
+        env.call_method(&clipboard, jni_str!("getPrimaryClip"), jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
+    if clip.is_null() || env.call_method(&clip, jni_str!("getItemCount"), jni_sig!("()I"), &[])?.i()? < 1 {
+        return Ok(None);
+    }
+    let item = env
+        .call_method(&clip, jni_str!("getItemAt"), jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?
+        .l()?;
+    // Text, or a URI clip; coerceToText could do I/O for content URIs, so it isn't used.
+    let mut value = env.call_method(&item, jni_str!("getText"), jni_sig!("()Ljava/lang/CharSequence;"), &[])?.l()?;
+    if value.is_null() {
+        value = env.call_method(&item, jni_str!("getUri"), jni_sig!("()Landroid/net/Uri;"), &[])?.l()?;
+    }
+    if value.is_null() {
+        return Ok(None);
+    }
+    let text = env.call_method(&value, jni_str!("toString"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+    let text = env.cast_local::<JString>(text)?.try_to_string(env)?;
+    let text = text.trim();
+    if !is_pair_uri(text) {
+        return Ok(None);
+    }
+    env.call_method(&clipboard, jni_str!("clearPrimaryClip"), jni_sig!("()V"), &[])?;
+    Ok(Some(text.to_string()))
 }
 
 fn finish(env: &mut Env, this: &JObject) -> Result<()> {

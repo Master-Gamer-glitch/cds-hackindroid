@@ -1,14 +1,19 @@
 //! `org.hackindroid.cds.CdsService`: the foreground service that keeps the core running with
-//! the app closed. Its notification shows the link state.
+//! the app closed. It runs the link to the Mac (crate::link) and its notification shows the
+//! link's state.
 
 use jni::errors::Result;
 use jni::objects::JObject;
 use jni::sys::jint;
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str};
 
-use super::app;
+use cds_proto::{Envelope, Hello};
+
 use super::jni_util::{LogAndClear, attempt, log_error};
-use crate::core::{self, Status, Stop};
+use super::wifi::MulticastLock;
+use super::{app, net, ui};
+use crate::core::{self, Session, Status, Stop};
+use crate::{link, store};
 
 const CHANNEL_ID: &str = "cds";
 const CHANNEL_NAME: &str = "Connection";
@@ -33,9 +38,9 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onCreate<'caller>(
             log_error(env, "CdsService: init", e);
         }
         if !matches!(core::status(), Status::Connected(_)) {
-            // Until the link exists, all we can tell is whether a Mac was ever paired.
-            let paired = app::files_dir().is_some_and(core::is_paired);
-            core::set_status(if paired { Status::Waiting } else { Status::NotPaired });
+            // The link sets the status once it runs; until then, show what is stored.
+            let mac = app::files_dir().and_then(store::load_mac);
+            core::set_status(mac.map_or(Status::NotPaired, |m| Status::Waiting(m.name)));
         }
         let _ = attempt(env, "CdsService: notification channel", |env| create_channel(env, &this));
         // Android kills the app if startForeground doesn't follow startForegroundService
@@ -61,6 +66,7 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onCreate<'caller>(
             return Ok(());
         }
         core::start_work(run);
+        let _ = attempt(env, "CdsService: network callback", net::register);
         log::info!("service: created");
         Ok(())
     })
@@ -93,7 +99,8 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onDestroy<'caller>(
     mut env: EnvUnowned<'caller>,
     _this: JObject<'caller>,
 ) {
-    env.with_env(|_env| -> Result<()> {
+    env.with_env(|env| -> Result<()> {
+        let _ = attempt(env, "CdsService: network callback", net::unregister);
         core::stop_work();
         log::info!("service: destroyed");
         Ok(())
@@ -101,9 +108,64 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onDestroy<'caller>(
     .resolve_with::<LogAndClear, _>(|| "CdsService.onDestroy")
 }
 
-/// The service's work on the core thread. For now it keeps the notification in step with the
-/// status; the link to the Mac (cds-proto) will run here too.
-async fn run(mut stop: Stop) {
+/// The service's work on the core thread: the link to the Mac, and the notification kept in
+/// step with its status.
+async fn run(stop: Stop) {
+    // Notifications first: they subscribe to the status before the link first sets it.
+    tokio::join!(notifications(stop.clone()), run_link(stop));
+}
+
+async fn run_link(mut stop: Stop) {
+    let Some(app) = app::get() else { return };
+    let cfg = link::Config {
+        dir: app.files_dir().to_path_buf(),
+        hello: Hello {
+            name: app.device_name().into(),
+            platform: cds_proto::Platform::Android,
+            version: env!("CARGO_PKG_VERSION").into(),
+            caps: Vec::new(),
+        },
+        mdns: true,
+    };
+    let mut inbox = tokio::select! {
+        inbox = core::inbox() => inbox,
+        _ = stop.wait() => return,
+    };
+    link::run(cfg, Phone, &mut inbox, &mut stop).await;
+}
+
+/// What the link reaches on the phone.
+struct Phone;
+
+impl link::Platform for Phone {
+    fn set_status(&self, status: Status) {
+        core::set_status(status);
+    }
+
+    fn set_session(&self, session: Option<Session>) {
+        core::set_session(session);
+    }
+
+    fn received(&self, envelope: Envelope) {
+        core::publish(envelope);
+    }
+
+    fn toast(&self, text: &str) {
+        ui::toast(text);
+    }
+
+    fn multicast_lock(&self) -> Box<dyn Send> {
+        match app::with_env(|env| MulticastLock::acquire(env, "cds")) {
+            Ok(lock) => Box::new(lock),
+            Err(e) => {
+                log::warn!("service: no multicast lock, mDNS may miss the Mac: {e}");
+                Box::new(())
+            }
+        }
+    }
+}
+
+async fn notifications(mut stop: Stop) {
     let mut status = core::watch_status();
     status.mark_unchanged();
     loop {
