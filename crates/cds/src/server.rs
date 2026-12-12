@@ -251,7 +251,10 @@ impl State {
         // The phone picks its name: keep it to one short line before it goes anywhere.
         let name = cds_proto::clean_name(&acc.hello.name).unwrap_or_else(|| "Android".into());
         if acc.new_pairing {
-            *self.offer.lock().unwrap() = None;
+            // A `cds pair` during the handshake may have opened a new offer: leave that one.
+            if let Some(used) = &offer {
+                close_offer(&mut self.offer.lock().unwrap(), used);
+            }
             self.add_peer(key, &name);
             info!("paired with {name:?} ({}) at {addr}", key.fingerprint());
             notify::show("Paired", &format!("{name} is paired with this Mac."));
@@ -378,6 +381,13 @@ impl State {
     }
 }
 
+/// Closes the open offer if it is `used` (the same Arc, not just an equal one).
+fn close_offer<T>(open: &mut Option<Arc<T>>, used: &Arc<T>) {
+    if open.as_ref().is_some_and(|o| Arc::ptr_eq(o, used)) {
+        *open = None;
+    }
+}
+
 /// Binds the control socket. A socket file nobody answers on is left over from a
 /// crash and is replaced; one that answers means cds is already running.
 async fn bind_ctl(dir: &std::path::Path) -> io::Result<UnixListener> {
@@ -441,6 +451,18 @@ pub async fn request(dir: &std::path::Path, line: &str) -> io::Result<Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_used_offer_is_closed() {
+        let used = Arc::new(PairingOffer::new(cds_proto::PAIRING_TTL));
+        let newer = Arc::new(PairingOffer::new(cds_proto::PAIRING_TTL));
+        let mut open = Some(newer.clone());
+        close_offer(&mut open, &used);
+        assert!(open.as_ref().is_some_and(|o| Arc::ptr_eq(o, &newer)), "a newer offer stays open");
+        let mut open = Some(used.clone());
+        close_offer(&mut open, &used);
+        assert!(open.is_none());
+    }
 
     #[test]
     fn handshakes_are_capped_in_all_and_per_address() {
