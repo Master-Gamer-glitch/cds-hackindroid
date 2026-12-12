@@ -17,7 +17,7 @@ pub mod kind {
 
     /// Session: Hello, Ping, Pong.
     pub const CORE: RangeInclusive<u16> = 0x0000..=0x00FF;
-    /// Universal clipboard (reserved).
+    /// Universal clipboard.
     pub const CLIPBOARD: RangeInclusive<u16> = 0x0100..=0x01FF;
     /// AirPods popup, signals and switching (reserved).
     pub const AIRPODS: RangeInclusive<u16> = 0x0200..=0x02FF;
@@ -31,6 +31,8 @@ pub mod kind {
     pub const HELLO: u16 = 0x0001;
     pub const PING: u16 = 0x0002;
     pub const PONG: u16 = 0x0003;
+    /// [`Clip`](super::Clip): something was copied on the sender.
+    pub const CLIP: u16 = 0x0101;
 }
 
 /// A message as sent on the wire: a kind and an opaque body.
@@ -80,6 +82,28 @@ pub struct Hello {
     pub caps: Vec<String>,
 }
 
+/// Something copied on the sender, to put on the receiver's clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clip {
+    /// Random per copy. A receiver that writes the clip to its clipboard
+    /// remembers the id and doesn't send that copy back.
+    pub id: u64,
+    pub content: ClipContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipContent {
+    /// Plain text, links included.
+    Text(String),
+    /// An image, e.g. `image/png`, at most [`MAX_CLIP_IMAGE`] bytes.
+    Image { mime: String, data: Vec<u8> },
+    /// A content type this version does not know: ignore the clip.
+    Other(u8),
+}
+
+/// Largest image a clip carries; bigger images aren't sent.
+pub const MAX_CLIP_IMAGE: usize = 16 << 20;
+
 /// The messages this version understands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -88,6 +112,7 @@ pub enum Message {
     /// Keepalive; answered with Pong. Handled by the connection.
     Ping,
     Pong,
+    Clip(Clip),
 }
 
 impl Message {
@@ -96,6 +121,7 @@ impl Message {
             Message::Hello(_) => kind::HELLO,
             Message::Ping => kind::PING,
             Message::Pong => kind::PONG,
+            Message::Clip(_) => kind::CLIP,
         }
     }
 
@@ -112,6 +138,21 @@ impl Message {
                 }
             }
             Message::Ping | Message::Pong => {}
+            Message::Clip(c) => {
+                e.varint(c.id);
+                match &c.content {
+                    ClipContent::Text(t) => {
+                        e.u8(1);
+                        e.str(t);
+                    }
+                    ClipContent::Image { mime, data } => {
+                        e.u8(2);
+                        e.str(mime);
+                        e.bytes(data);
+                    }
+                    ClipContent::Other(n) => e.u8(*n),
+                }
+            }
         }
         e.0
     }
@@ -138,6 +179,15 @@ impl Message {
             }
             kind::PING => Message::Ping,
             kind::PONG => Message::Pong,
+            kind::CLIP => {
+                let id = d.varint()?;
+                let content = match d.u8()? {
+                    1 => ClipContent::Text(d.str()?),
+                    2 => ClipContent::Image { mime: d.str()?, data: d.bytes()?.to_vec() },
+                    n => ClipContent::Other(n),
+                };
+                Message::Clip(Clip { id, content })
+            }
             _ => return Ok(None),
         }))
     }
@@ -281,6 +331,18 @@ mod tests {
         e.str("v");
         e.varint(u64::MAX);
         assert!(Message::decode(&Envelope { kind: kind::HELLO, body: e.0 }).is_err());
+    }
+
+    #[test]
+    fn clip_round_trip() {
+        for content in [
+            ClipContent::Text("https://example.com/ü".into()),
+            ClipContent::Image { mime: "image/png".into(), data: vec![0x89, b'P', b'N', b'G'] },
+            ClipContent::Other(7),
+        ] {
+            let m = Message::Clip(Clip { id: u64::MAX, content });
+            assert_eq!(Message::decode(&m.to_envelope()).unwrap(), Some(m));
+        }
     }
 
     #[test]

@@ -97,7 +97,7 @@ A receiver skips messages of kinds it does not know.
 | Kinds | Area |
 | --- | --- |
 | `0x0000`-`0x00FF` | session |
-| `0x0100`-`0x01FF` | clipboard (reserved) |
+| `0x0100`-`0x01FF` | clipboard |
 | `0x0200`-`0x02FF` | AirPods (reserved) |
 | `0x0300`-`0x03FF` | Handoff (reserved) |
 | `0x0400`-`0x04FF` | camera and mic (reserved) |
@@ -108,10 +108,11 @@ A receiver skips messages of kinds it does not know.
 | `0x0001` | Hello | name: str, platform: u8 (1 Mac, 2 Android), version: str, caps: list of str |
 | `0x0002` | Ping | empty |
 | `0x0003` | Pong | empty |
+| `0x0101` | Clip | id: varint (random per copy), type: u8, then for type 1 (text) text: str; for type 2 (image) mime: str, data: bytes (at most 16 MiB). Other types: ignore the clip. |
 
 Body encoding: fields in order; `u8` is one byte; `varint` is unsigned
 LEB128 (at most 10 bytes, fits u64); `str` is `varint length || UTF-8`;
-`list` is `varint count || items`. A decoder ignores bytes after the
+`list` is `varint count || items`; `bytes` is `varint length || bytes`. A decoder ignores bytes after the
 fields it knows and reads absent trailing fields as 0 or empty, so new
 fields are only ever appended.
 
