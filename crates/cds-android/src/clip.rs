@@ -22,6 +22,9 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::core::{self, Status, Stop};
 
+/// The Hello capability for the clipboard, on both sides.
+pub const CAP: &str = "clipboard";
+
 /// Where received images are kept, under the app's cache dir.
 pub const IMAGE_DIR: &str = "clip";
 
@@ -47,6 +50,8 @@ pub enum Outcome {
     Already(String),
     /// No session; the paired Mac's name, if paired.
     NotConnected(Option<String>),
+    /// The Mac of this name doesn't share its clipboard (cds --no-clipboard).
+    Off(String),
     Empty,
     /// Marked sensitive (a password, say): not sent.
     Sensitive,
@@ -65,6 +70,7 @@ impl Outcome {
             Outcome::Already(mac) => format!("Already on {mac}"),
             Outcome::NotConnected(Some(mac)) => format!("Not connected to {mac}"),
             Outcome::NotConnected(None) => "Not paired with a Mac. Run cds pair on the Mac.".into(),
+            Outcome::Off(mac) => format!("Clipboard sharing is off on {mac}"),
             Outcome::Empty => "The clipboard is empty".into(),
             Outcome::Sensitive => "Not sent: the clipboard holds something sensitive".into(),
             Outcome::Unsupported => "cds sends text and images only".into(),
@@ -118,6 +124,10 @@ pub fn send(content: ClipContent) -> Outcome {
             Status::Waiting(mac) | Status::Connected(mac) => Some(mac),
         });
     };
+    if !session.clipboard {
+        log::info!("clip: {} doesn't share its clipboard; not sent", session.mac);
+        return Outcome::Off(session.mac);
+    }
     let hash = fingerprint(&content);
     {
         let mut last = last();
@@ -338,6 +348,7 @@ mod tests {
         assert_eq!(Outcome::Sent("Studio".into()).text(), "Sent to Studio");
         assert_eq!(Outcome::NotConnected(Some("Studio".into())).text(), "Not connected to Studio");
         assert_eq!(Outcome::TooBig.text(), "Not sent: images over 16 MB aren't sent");
+        assert_eq!(Outcome::Off("Studio".into()).text(), "Clipboard sharing is off on Studio");
     }
 
     #[test]

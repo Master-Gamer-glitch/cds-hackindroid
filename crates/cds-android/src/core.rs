@@ -69,6 +69,9 @@ pub struct Session {
     pub mac: String,
     /// Sends messages to the Mac; fails once the session has ended.
     pub sender: Sender,
+    /// The Mac shares its clipboard (its Hello lists [`crate::clip::CAP`]); it doesn't with
+    /// `cds --no-clipboard`.
+    pub clipboard: bool,
 }
 
 pub struct Core {

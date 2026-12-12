@@ -271,7 +271,8 @@ impl<P: Platform> Link<P> {
         // every session look short.
         let started = SystemTime::now();
         log::info!("link: connected to {} ({}, cds {})", mac.name, mac.key.fingerprint(), hello.version);
-        self.p.set_session(Some(Session { mac: mac.name.clone(), sender: conn.sender() }));
+        let clipboard = hello.caps.iter().any(|c| c == crate::clip::CAP);
+        self.p.set_session(Some(Session { mac: mac.name.clone(), sender: conn.sender(), clipboard }));
         self.p.set_status(Status::Connected(mac.name.clone()));
         let next = loop {
             tokio::select! {
@@ -460,6 +461,8 @@ mod tests {
     enum Seen {
         Status(Status),
         Session(Option<String>),
+        /// A session started; whether the Mac shares its clipboard.
+        Clipboard(bool),
         Received(u16),
         Toast(String),
     }
@@ -471,6 +474,9 @@ mod tests {
             let _ = self.0.send(Seen::Status(s));
         }
         fn set_session(&self, s: Option<Session>) {
+            if let Some(s) = &s {
+                let _ = self.0.send(Seen::Clipboard(s.clipboard));
+            }
             let _ = self.0.send(Seen::Session(s.map(|s| s.mac)));
         }
         fn received(&self, e: Envelope) {
@@ -535,6 +541,8 @@ mod tests {
         let phone: PublicKey = acc.conn.peer();
         expect(&mut seen, Seen::Toast("Pairing with Pairing Name…".into())).await;
         expect(&mut seen, Seen::Toast("Paired with Studio".into())).await;
+        // This Mac's Hello lists no clipboard (cds --no-clipboard).
+        expect(&mut seen, Seen::Clipboard(false)).await;
         expect(&mut seen, Seen::Status(Status::Connected("Studio".into()))).await;
         let stored = store::load_mac(&dir).unwrap();
         assert_eq!((stored.key, stored.name.as_str()), (mac_id.public(), "Studio"));
@@ -547,8 +555,10 @@ mod tests {
         expect(&mut seen, Seen::Session(None)).await;
         expect(&mut seen, Seen::Status(Status::Waiting("Studio".into()))).await;
         let (s, _) = listener.accept().await.unwrap();
-        let acc = accept(s, &mac_id, &mac_hello, |k| *k == phone, None).await.unwrap();
+        let sharing = Hello { caps: vec![crate::clip::CAP.into()], ..mac_hello.clone() };
+        let acc = accept(s, &mac_id, &sharing, |k| *k == phone, None).await.unwrap();
         assert!(!acc.new_pairing);
+        expect(&mut seen, Seen::Clipboard(true)).await;
         expect(&mut seen, Seen::Status(Status::Connected("Studio".into()))).await;
 
         // The used code again: the session gives way to the pairing, which fails.

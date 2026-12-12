@@ -127,7 +127,7 @@ async fn run_link(mut stop: Stop) {
             name: app.device_name().into(),
             platform: cds_proto::Platform::Android,
             version: env!("CARGO_PKG_VERSION").into(),
-            caps: vec!["clipboard".into()],
+            caps: vec![clip::CAP.into()],
         },
         mdns: true,
     };
@@ -266,7 +266,8 @@ fn notification<'local>(env: &mut Env<'local>, context: &JObject, status: &Statu
         &b,
         &[JValue::Int(FOREGROUND_SERVICE_IMMEDIATE)],
     )?;
-    if matches!(status, Status::Connected(_)) {
+    // Not offered when the Mac doesn't share its clipboard (the tile then says so).
+    if matches!(status, Status::Connected(_)) && core::session().is_none_or(|s| s.clipboard) {
         // Opens ClipActivity, which can read the clipboard (the service can't) and sends it.
         let title = env.new_string("Send clipboard")?;
         let intent = clipboard::send_intent(env, context)?;
