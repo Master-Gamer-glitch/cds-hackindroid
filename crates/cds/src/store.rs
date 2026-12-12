@@ -1,6 +1,7 @@
 //! What cds keeps on disk, in `~/Library/Application Support/cds`:
 //! `identity.key` (this Mac's Noise secret key, 0600) and `peers.tsv` (paired phones:
-//! base64url public key, tab, name).
+//! base64url public key, tab, name). The daemon also keeps `ctl.sock` (its control socket)
+//! and `ctl.lock` (locked while it runs) there.
 
 use std::fs;
 use std::io::{self, Write};

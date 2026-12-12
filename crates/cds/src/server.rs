@@ -49,6 +49,8 @@ pub struct State {
     /// Clips sent or received lately.
     clips: Mutex<Recent>,
     handshakes: Arc<Mutex<Handshakes>>,
+    /// `ctl.lock`, locked for the daemon's life.
+    _lock: std::fs::File,
 }
 
 /// A connected phone. `sender` is how features reach it; `kick` ends the session.
@@ -69,7 +71,7 @@ pub fn ctl_path(dir: &std::path::Path) -> PathBuf {
 /// `share_clipboard` false (`--no-clipboard`) leaves the clipboard alone.
 pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>, share_clipboard: bool) -> io::Result<()> {
     raise_fd_limit();
-    let ctl = bind_ctl(&dir).await?;
+    let (ctl, lock) = bind_ctl(&dir).await?;
     let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await {
         Ok(l) => l,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
@@ -102,6 +104,7 @@ pub async fn run(dir: PathBuf, pair: Option<crate::PairShow>, share_clipboard: b
         clipboard,
         clips: Mutex::new(Recent::new()),
         handshakes: Arc::new(Mutex::new(Handshakes::default())),
+        _lock: lock,
     });
     let fingerprint = st.me.public().fingerprint();
     let _bonjour = bonjour::register(&name, "_cds._tcp", port, &[("id", &fingerprint)])
@@ -388,15 +391,26 @@ fn close_offer<T>(open: &mut Option<Arc<T>>, used: &Arc<T>) {
     }
 }
 
-/// Binds the control socket. A socket file nobody answers on is left over from a
-/// crash and is replaced; one that answers means cds is already running.
-async fn bind_ctl(dir: &std::path::Path) -> io::Result<UnixListener> {
+/// Takes `ctl.lock` (an flock held until the daemon exits, released by the system even after
+/// a crash), then binds the control socket. Two daemons starting at once can't both get past
+/// the lock, so the one that does may replace a socket file left over from a crash. A socket
+/// that answers means a cds without the lock (an older version) is running.
+async fn bind_ctl(dir: &std::path::Path) -> io::Result<(UnixListener, std::fs::File)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let running = || io::Error::new(io::ErrorKind::AddrInUse, "cds is already running");
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(dir.join("ctl.lock"))?;
+    // SAFETY: flock on a descriptor `lock` owns.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) { running() } else { e });
+    }
     let path = ctl_path(dir);
     if UnixStream::connect(&path).await.is_ok() {
-        return Err(io::Error::new(io::ErrorKind::AddrInUse, "cds is already running"));
+        return Err(running());
     }
     let _ = std::fs::remove_file(&path);
-    UnixListener::bind(&path)
+    Ok((UnixListener::bind(&path)?, lock))
 }
 
 /// One request line per connection, answered with text and closed. A reply starting
