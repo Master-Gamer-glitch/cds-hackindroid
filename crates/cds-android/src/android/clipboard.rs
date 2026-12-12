@@ -48,6 +48,19 @@ pub enum Read {
     Skip(Outcome),
 }
 
+// bionic's mallopt: M_PURGE returns the allocator's cached free memory to the system.
+const M_PURGE: std::ffi::c_int = -101;
+
+unsafe extern "C" {
+    fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+/// For [`clip::set_release`]: a clip image is a few MB the allocator would otherwise keep.
+pub fn purge() {
+    // SAFETY: a plain libc call; M_PURGE takes no pointer.
+    unsafe { mallopt(M_PURGE, 0) };
+}
+
 /// The clip target the service hands to [`clip::receive`].
 pub struct Clipboard;
 

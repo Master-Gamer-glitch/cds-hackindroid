@@ -115,6 +115,7 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onDestroy<'caller>(
 async fn run(stop: Stop) {
     // Notifications and the clipboard first: they subscribe to the status and the Mac's
     // messages before the link first sets or publishes any.
+    clip::set_release(clipboard::purge);
     tokio::join!(notifications(stop.clone()), clip::receive(Clipboard, stop.clone()), run_link(stop));
 }
 

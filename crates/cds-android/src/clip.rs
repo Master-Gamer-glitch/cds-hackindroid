@@ -14,7 +14,7 @@
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use cds_proto::{Clip, ClipContent, MAX_CLIP_IMAGE, Message, kind};
@@ -81,6 +81,20 @@ pub trait Target: Send + Sync + 'static {
     fn set_image(&self, id: u64, mime: &str, data: Vec<u8>) -> Result<(), String>;
 }
 
+/// Called once an image has been sent or put on the clipboard, to hand the freed memory back
+/// to the system (set by the platform; the allocator otherwise keeps it cached).
+static RELEASE: OnceLock<fn()> = OnceLock::new();
+
+pub fn set_release(release: fn()) {
+    let _ = RELEASE.set(release);
+}
+
+fn release() {
+    if let Some(release) = RELEASE.get() {
+        release();
+    }
+}
+
 /// Hash of the content last sent or received.
 static LAST: Mutex<Option<u64>> = Mutex::new(None);
 
@@ -116,9 +130,15 @@ pub fn send(content: ClipContent) -> Outcome {
     let id = new_id();
     log::info!("clip: sending {} to {} (id {id:016x})", describe(&content), session.mac);
     let mac = session.mac.clone();
+    let image = matches!(content, ClipContent::Image { .. });
     drop(core::spawn(async move {
         let message = Message::Clip(Clip { id, content });
-        if let Err(e) = session.sender.send(&message).await {
+        let sent = session.sender.send(&message).await;
+        drop(message);
+        if image {
+            release();
+        }
+        if let Err(e) = sent {
             log::warn!("clip: sending to {} failed: {e}", session.mac);
             // Let the user try again.
             let mut last = last();
@@ -195,7 +215,9 @@ pub fn apply<T: Target>(target: &T, clip: Clip) {
     let set = match content {
         ClipContent::Text(text) if !text.is_empty() => target.set_text(id, &text),
         ClipContent::Image { mime, data } if image_ext(&mime).is_some() && data.len() <= MAX_CLIP_IMAGE => {
-            target.set_image(id, &mime, data)
+            let set = target.set_image(id, &mime, data);
+            release();
+            set
         }
         _ => {
             log::info!("clip: ignoring {what} from the Mac (id {id:016x})");
