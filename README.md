@@ -50,6 +50,12 @@ Development: `cargo test --workspace`.
 
 ### v0.1.0
 
+- Feature: `cds` runs on the Mac and announces itself on the Wi-Fi. `cds pair` shows a QR code that pairs an Android phone; `cds devices` lists paired phones and `cds unpair` forgets one. It uses about 2 MB of memory.
+- Security: A pairing code works once and for 10 minutes. Paired devices talk end-to-end encrypted and each checks the other's key; the Mac doesn't answer devices it hasn't paired with.
+- Feature: The Android app runs in the background with a status notification, and starts again after a reboot or an update.
+- Enhancement: The Android app is built from Rust alone (`cargo xtask apk`), with no Java or Gradle.
+- Docs: The README says what cds will do, how to run a release on the Mac and the phone, and how to build both.
+
 </details>
 
 ## License
