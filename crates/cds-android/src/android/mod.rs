@@ -2,6 +2,7 @@
 //! (`Java_org_hackindroid_cds_<Class>_<method>`); the activity is the framework's
 //! NativeActivity, entered through `ANativeActivity_onCreate`.
 
+pub mod activity;
 pub mod app;
 pub mod jni_util;
 pub mod logger;
