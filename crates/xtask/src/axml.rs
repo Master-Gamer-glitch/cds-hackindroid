@@ -246,7 +246,10 @@ impl Parser<'_> {
 
     fn skip_past(&mut self, end: &str) -> Result<(), String> {
         match self.rest().find(end) {
-            Some(n) => Ok(self.i += n + end.len()),
+            Some(n) => {
+                self.i += n + end.len();
+                Ok(())
+            }
             None => Err(self.error(&format!("missing {end}"))),
         }
     }
@@ -608,10 +611,11 @@ pub fn compile(root: &Element) -> Result<Vec<u8>, String> {
         return Err(format!("AndroidManifest.xml: <{root}> must declare xmlns:android=\"{ANDROID_NS}\""));
     }
     for (n, v) in &root.attrs {
-        if let Some(prefix) = n.strip_prefix("xmlns:") {
-            if prefix != "android" && !(prefix == "tools" && v == TOOLS_NS) {
-                return Err(format!("AndroidManifest.xml: unsupported namespace {n}={v:?}"));
-            }
+        if let Some(prefix) = n.strip_prefix("xmlns:")
+            && prefix != "android"
+            && !(prefix == "tools" && v == TOOLS_NS)
+        {
+            return Err(format!("AndroidManifest.xml: unsupported namespace {n}={v:?}"));
         }
     }
     let mut w = Writer { pool: Pool::default(), body: Vec::new(), android_ns: 0 };

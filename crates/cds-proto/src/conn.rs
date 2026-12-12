@@ -26,8 +26,8 @@ pub(crate) const MAX_FRAME: usize = 65535;
 const TAG_LEN: usize = 16;
 const MAX_PLAIN: usize = MAX_FRAME - TAG_LEN;
 
-type BoxRead = Pin<Box<dyn AsyncRead + Send>>;
-type BoxWrite = Pin<Box<dyn AsyncWrite + Send>>;
+type BoxRead = Pin<Box<dyn AsyncRead + Send + Sync>>;
+type BoxWrite = Pin<Box<dyn AsyncWrite + Send + Sync>>;
 
 struct WriteHalf {
     w: BoxWrite,

@@ -50,7 +50,7 @@ pub async fn accept<S>(
     offer: Option<&PairingOffer>,
 ) -> Result<Accepted>
 where
-    S: AsyncRead + AsyncWrite + Send + 'static,
+    S: AsyncRead + AsyncWrite + Send + Sync + 'static,
 {
     timeout(HANDSHAKE_TIMEOUT, accept_inner(stream, me, hello, is_paired, offer))
         .await
@@ -65,7 +65,7 @@ async fn accept_inner<S>(
     offer: Option<&PairingOffer>,
 ) -> Result<Accepted>
 where
-    S: AsyncRead + AsyncWrite + Send + 'static,
+    S: AsyncRead + AsyncWrite + Send + Sync + 'static,
 {
     let (r, w) = tokio::io::split(stream);
     let (mut r, mut w) = (Box::pin(r), Box::pin(w));
@@ -127,7 +127,7 @@ where
 /// Hello, whose name is the verified one to store with `uri.key`.
 pub async fn pair<S>(stream: S, me: &Identity, uri: &PairUri, hello: &Hello) -> Result<(Connection, Hello)>
 where
-    S: AsyncRead + AsyncWrite + Send + 'static,
+    S: AsyncRead + AsyncWrite + Send + Sync + 'static,
 {
     timeout(HANDSHAKE_TIMEOUT, async {
         let pre = preamble(MODE_PAIR);
@@ -158,7 +158,7 @@ where
 /// `server`. Returns the session and the Mac's Hello.
 pub async fn connect<S>(stream: S, me: &Identity, server: &PublicKey, hello: &Hello) -> Result<(Connection, Hello)>
 where
-    S: AsyncRead + AsyncWrite + Send + 'static,
+    S: AsyncRead + AsyncWrite + Send + Sync + 'static,
 {
     timeout(HANDSHAKE_TIMEOUT, async {
         let pre = preamble(MODE_CONNECT);
