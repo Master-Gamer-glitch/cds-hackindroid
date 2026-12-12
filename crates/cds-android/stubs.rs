@@ -94,6 +94,28 @@ pub fn classes() -> Vec<Class> {
                 native("openFile", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;"),
             ],
         },
+        // Opened by the "Send clipboard" tile and notification action: the same native code as
+        // the launcher (NativeActivity), told apart by class. Reads the clipboard once it has
+        // window focus, which only the focused app may.
+        Class {
+            name: "org/hackindroid/cds/ClipActivity",
+            superclass: "android/app/NativeActivity",
+            interfaces: vec![],
+            load_library: None,
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![],
+        },
+        // The "Send clipboard" Quick Settings tile.
+        Class {
+            name: "org/hackindroid/cds/ClipTile",
+            superclass: "android/service/quicksettings/TileService",
+            interfaces: vec![],
+            load_library: Some(LIBRARY),
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![native("onStartListening", "()V"), native("onClick", "()V")],
+        },
     ]
 }
 

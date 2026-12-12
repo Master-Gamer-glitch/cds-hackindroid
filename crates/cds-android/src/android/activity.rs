@@ -4,6 +4,12 @@
 //! It has no UI yet. It starts the service, hands a `cds://pair?...` link to the core, asks for
 //! POST_NOTIFICATIONS once, shows a toast and finishes. Its window is transparent.
 //!
+//! The same code runs `ClipActivity` (a NativeActivity subclass dexgen generates, opened by the
+//! "Send clipboard" tile and notification action): it waits for window focus, sends the
+//! clipboard to the Mac (see clipboard.rs), shows the outcome and finishes. Which one runs is
+//! told by the component's class, not the intent, so other apps can't pick the mode.
+//! The launcher also sends the clipboard when it gets focus, if the Mac doesn't have it yet.
+//!
 //! Pairing links come from the launching intent or, because a camera app may not open a
 //! custom-scheme link from a QR code, from the clipboard: each time the window gains focus
 //! (Android only lets the focused app read the clipboard) the activity reads the clipboard
@@ -27,10 +33,14 @@ use jni::objects::{JObject, JObjectArray, JString};
 use jni::vm::JavaVM;
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str};
 
+use super::clipboard::{self, Read};
 use super::jni_util::{LogAndClear, attempt};
 use super::{app, logger, ui};
+use crate::clip::Outcome;
 use crate::core;
 use crate::launch::{PermissionFlow, is_pair_uri};
+
+const CLIP_ACTIVITY: &str = "org.hackindroid.cds.ClipActivity";
 
 const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
 const PERMISSION_REQUEST: i32 = 1;
@@ -93,9 +103,20 @@ unsafe extern "C" {
     fn AInputQueue_finishEvent(queue: *mut c_void, event: *mut c_void, handled: c_int);
 }
 
+/// Which activity this is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    /// The launcher (android.app.NativeActivity).
+    #[default]
+    Launcher,
+    /// ClipActivity: send the clipboard and finish.
+    Clipboard,
+}
+
 /// Per-activity state, boxed in `ANativeActivity.instance`.
 #[derive(Default)]
 struct State {
+    mode: Mode,
     permission: PermissionFlow,
     /// A pairing link was handed to the core (from the intent or the clipboard).
     linked: bool,
@@ -133,6 +154,17 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
 
 fn on_create(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
     app::init(env, this)?;
+    state.mode = attempt(env, "activity: component", |env| mode(env, this)).unwrap_or_default();
+    if state.mode != Mode::Launcher {
+        log::info!("activity: {:?}", state.mode);
+        // The link may not be running (the user stopped the app, say); it can't connect before
+        // this activity is done, but the next send then works.
+        if app::files_dir().is_some_and(core::is_paired) {
+            let _ = attempt(env, "activity: start service", app::start_service);
+        }
+        // Wait for window focus to read the clipboard.
+        return Ok(());
+    }
     let uri = attempt(env, "activity: read intent", |env| intent_data(env, this)).flatten();
     if let Some(uri) = uri.filter(|u| is_pair_uri(u)) {
         // The link shows "Pairing with ..." and the outcome as toasts.
@@ -159,12 +191,24 @@ fn on_create(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
 /// The window gained focus: look at the clipboard once, then finish unless the permission
 /// dialog is still to come.
 fn on_focus(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
-    if !state.linked
-        && let Some(uri) = attempt(env, "activity: read clipboard", |env| clipboard_pair_uri(env, this)).flatten()
-    {
-        log::info!("activity: pairing link on the clipboard");
-        core::on_pair_uri(uri);
-        state.linked = true;
+    if state.mode == Mode::Clipboard {
+        let read = attempt(env, "activity: read clipboard", |env| clipboard::read(env, this));
+        clipboard::submit(read.unwrap_or(Read::Skip(Outcome::Failed)), |outcome| clipboard::tell(&outcome));
+        return finish(env, this);
+    }
+    let mut read = None;
+    if !state.linked {
+        read = attempt(env, "activity: read clipboard", |env| clipboard::read(env, this));
+        if let Some(Read::Text(text)) = &read
+            && is_pair_uri(text.trim())
+        {
+            // The single-use link isn't left around, or sent to the Mac.
+            log::info!("activity: pairing link on the clipboard");
+            core::on_pair_uri(text.trim().to_string());
+            let _ = attempt(env, "activity: clear clipboard", |env| clipboard::clear(env, this));
+            state.linked = true;
+            read = None;
+        }
     }
     if state.permission.on_return() {
         if attempt(env, "activity: check permission", |env| notifications_allowed(env, this)) == Some(true) {
@@ -179,14 +223,31 @@ fn on_focus(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
         return Ok(()); // focus came before the dialog showed
     }
     if !state.linked {
-        let message = if app::files_dir().is_some_and(core::is_paired) {
-            "cds is running"
+        if !app::files_dir().is_some_and(core::is_paired) {
+            let message = "cds is running, not paired yet. Run cds pair on the Mac.";
+            let _ = attempt(env, "activity: toast", |env| ui::show(env, message));
+        } else if let Some(read @ (Read::Text(_) | Read::Image { .. })) = read {
+            // Sent if the Mac doesn't have it yet; the toast says which.
+            clipboard::submit(read, |outcome| match outcome {
+                Outcome::Sent(mac) => ui::toast(&format!("cds is running. Sent the clipboard to {mac}.")),
+                _ => ui::toast("cds is running"),
+            });
         } else {
-            "cds is running, not paired yet. Run cds pair on the Mac."
-        };
-        let _ = attempt(env, "activity: toast", |env| ui::show(env, message));
+            let _ = attempt(env, "activity: toast", |env| ui::show(env, "cds is running"));
+        }
     }
     finish(env, this)
+}
+
+/// The activity's mode, from its component's class.
+fn mode(env: &mut Env, this: &JObject) -> Result<Mode> {
+    let component =
+        env.call_method(this, jni_str!("getComponentName"), jni_sig!("()Landroid/content/ComponentName;"), &[])?.l()?;
+    let class = env.call_method(&component, jni_str!("getClassName"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+    Ok(match clipboard::to_string(env, &class)?.as_deref() {
+        Some(CLIP_ACTIVITY) => Mode::Clipboard,
+        _ => Mode::Launcher,
+    })
 }
 
 unsafe extern "C" fn on_pause(activity: *mut ANativeActivity) {
@@ -307,44 +368,6 @@ fn request_notifications(env: &mut Env, this: &JObject) -> Result<()> {
     )?;
     log::info!("activity: asked for notifications");
     Ok(())
-}
-
-/// The clipboard's first item, if it is a pairing link; the clip is then cleared so the
-/// single-use link isn't left around or used twice. The clip's text is never logged.
-fn clipboard_pair_uri(env: &mut Env, this: &JObject) -> Result<Option<String>> {
-    let name = env.new_string("clipboard")?;
-    let clipboard = env
-        .call_method(this, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[
-            (&name).into(),
-        ])?
-        .l()?;
-    if clipboard.is_null() {
-        return Ok(None);
-    }
-    let clip =
-        env.call_method(&clipboard, jni_str!("getPrimaryClip"), jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
-    if clip.is_null() || env.call_method(&clip, jni_str!("getItemCount"), jni_sig!("()I"), &[])?.i()? < 1 {
-        return Ok(None);
-    }
-    let item = env
-        .call_method(&clip, jni_str!("getItemAt"), jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?
-        .l()?;
-    // Text, or a URI clip; coerceToText could do I/O for content URIs, so it isn't used.
-    let mut value = env.call_method(&item, jni_str!("getText"), jni_sig!("()Ljava/lang/CharSequence;"), &[])?.l()?;
-    if value.is_null() {
-        value = env.call_method(&item, jni_str!("getUri"), jni_sig!("()Landroid/net/Uri;"), &[])?.l()?;
-    }
-    if value.is_null() {
-        return Ok(None);
-    }
-    let text = env.call_method(&value, jni_str!("toString"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
-    let text = env.cast_local::<JString>(text)?.try_to_string(env)?;
-    let text = text.trim();
-    if !is_pair_uri(text) {
-        return Ok(None);
-    }
-    env.call_method(&clipboard, jni_str!("clearPrimaryClip"), jni_sig!("()V"), &[])?;
-    Ok(Some(text.to_string()))
 }
 
 fn finish(env: &mut Env, this: &JObject) -> Result<()> {

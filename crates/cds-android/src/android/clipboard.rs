@@ -1,21 +1,49 @@
-//! The system clipboard: puts clips from the Mac on it.
+//! The system clipboard: puts clips from the Mac on it, and reads it for the Mac.
 //!
 //! A clip from the Mac carries its id in the ClipDescription extras, so it is recognized and
 //! not sent back even after the process restarts; images from the Mac are served by
 //! `ClipProvider` (see provider.rs) under [`AUTHORITY`].
+//!
+//! Android 10+ lets only the app with window focus (or the default keyboard) read the
+//! clipboard, so [`read`] is called by the activity once it has focus. Writing works from the
+//! background service.
 
+use std::fs::File;
+use std::io::Read as _;
+use std::os::fd::{FromRawFd, OwnedFd};
+
+use cds_proto::{ClipContent, MAX_CLIP_IMAGE};
 use jni::errors::{Error, Result};
 use jni::objects::{JObject, JObjectArray, JString};
 use jni::{Env, JValue, jni_sig, jni_str};
 
-use super::app;
-use crate::clip;
+use super::{app, ui};
+use crate::clip::{self, Outcome};
 
 /// The ContentProvider serving images from the Mac.
 pub const AUTHORITY: &str = "org.hackindroid.cds.clip";
+/// The activity the tile and the notification action open to read the clipboard.
+const CLIP_ACTIVITY: &str = "org.hackindroid.cds.ClipActivity";
 const LABEL: &str = "cds";
 /// ClipDescription extra holding the Mac's clip id.
 const EXTRA_CLIP_ID: &str = "org.hackindroid.cds.CLIP_ID";
+// android.content.ClipDescription.EXTRA_IS_SENSITIVE
+const EXTRA_IS_SENSITIVE: &str = "android.content.extra.IS_SENSITIVE";
+// android.content.Intent flags
+const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
+const FLAG_ACTIVITY_NO_ANIMATION: i32 = 0x0001_0000;
+// android.app.PendingIntent flags
+const FLAG_IMMUTABLE: i32 = 0x0400_0000;
+const FLAG_UPDATE_CURRENT: i32 = 0x0800_0000;
+
+/// What was found to send.
+pub enum Read {
+    Text(String),
+    /// An image, still to be read from `fd` (off the main thread).
+    Image { mime: String, fd: OwnedFd },
+    /// Nothing to send, and why.
+    Skip(Outcome),
+}
 
 /// The clip target the service hands to [`clip::receive`].
 pub struct Clipboard;
@@ -94,6 +122,188 @@ fn set_primary(env: &mut Env, id: u64, clip: &JObject) -> Result<()> {
     Ok(())
 }
 
+/// Reads the clipboard's first item. `context` must be the activity with window focus.
+/// Clips from the Mac and clips marked sensitive are recognized from the description alone,
+/// without reading the clip (which Android reports to the user).
+pub fn read(env: &mut Env, context: &JObject) -> Result<Read> {
+    env.with_local_frame(16, |env| {
+        let manager = clipboard_manager(env, context)?;
+        let description = env
+            .call_method(&manager, jni_str!("getPrimaryClipDescription"), jni_sig!("()Landroid/content/ClipDescription;"), &[])?
+            .l()?;
+        if description.is_null() {
+            return Ok(Read::Skip(Outcome::Empty));
+        }
+        let extras =
+            env.call_method(&description, jni_str!("getExtras"), jni_sig!("()Landroid/os/PersistableBundle;"), &[])?.l()?;
+        if !extras.is_null() {
+            let key = env.new_string(EXTRA_IS_SENSITIVE)?;
+            let sensitive = env
+                .call_method(&extras, jni_str!("getBoolean"), jni_sig!("(Ljava/lang/String;Z)Z"), &[
+                    (&key).into(),
+                    JValue::Bool(false),
+                ])?
+                .z()?;
+            if sensitive {
+                return Ok(Read::Skip(Outcome::Sensitive));
+            }
+            let key = env.new_string(EXTRA_CLIP_ID)?;
+            if env.call_method(&extras, jni_str!("containsKey"), jni_sig!("(Ljava/lang/String;)Z"), &[(&key).into()])?.z()? {
+                return Ok(Read::Skip(clip::already()));
+            }
+        }
+        let clip = env.call_method(&manager, jni_str!("getPrimaryClip"), jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
+        if clip.is_null() || env.call_method(&clip, jni_str!("getItemCount"), jni_sig!("()I"), &[])?.i()? < 1 {
+            return Ok(Read::Skip(Outcome::Empty));
+        }
+        let item = env
+            .call_method(&clip, jni_str!("getItemAt"), jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?
+            .l()?;
+        let text = env.call_method(&item, jni_str!("getText"), jni_sig!("()Ljava/lang/CharSequence;"), &[])?.l()?;
+        if let Some(text) = to_string(env, &text)? {
+            return Ok(Read::Text(text));
+        }
+        let uri = env.call_method(&item, jni_str!("getUri"), jni_sig!("()Landroid/net/Uri;"), &[])?.l()?;
+        if uri.is_null() {
+            return Ok(Read::Skip(Outcome::Unsupported)); // an Intent
+        }
+        let scheme = env.call_method(&uri, jni_str!("getScheme"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if to_string(env, &scheme)?.as_deref() != Some("content") {
+            // A link copied as a URI.
+            return Ok(to_string(env, &uri)?.map_or(Read::Skip(Outcome::Empty), Read::Text));
+        }
+        let authority = env.call_method(&uri, jni_str!("getAuthority"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if to_string(env, &authority)?.as_deref() == Some(AUTHORITY) {
+            return Ok(Read::Skip(clip::already()));
+        }
+        let mime = match content_type(env, context, &uri)? {
+            Some(m) => Some(m),
+            None => {
+                let m = env
+                    .call_method(&description, jni_str!("getMimeType"), jni_sig!("(I)Ljava/lang/String;"), &[JValue::Int(0)])?
+                    .l()?;
+                to_string(env, &m)?
+            }
+        };
+        image(env, context, &uri, mime)
+    })
+}
+
+/// Opens an image URI for reading; anything that isn't an image is skipped.
+fn image(env: &mut Env, context: &JObject, uri: &JObject, mime: Option<String>) -> Result<Read> {
+    let Some(mime) = mime.filter(|m| m.starts_with("image/")) else {
+        return Ok(Read::Skip(Outcome::Unsupported));
+    };
+    let resolver = resolver(env, context)?;
+    let mode = env.new_string("r")?;
+    let pfd = env
+        .call_method(
+            &resolver,
+            jni_str!("openFileDescriptor"),
+            jni_sig!("(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;"),
+            &[uri.into(), (&mode).into()],
+        )?
+        .l()?;
+    if pfd.is_null() {
+        return Ok(Read::Skip(Outcome::Failed));
+    }
+    let fd = env.call_method(&pfd, jni_str!("detachFd"), jni_sig!("()I"), &[])?.i()?;
+    // SAFETY: detachFd hands the descriptor over; nothing else closes it now.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    Ok(Read::Image { mime, fd })
+}
+
+/// Sends what [`read`] found. `done` gets the outcome: at once, or for an
+/// image once it is read, on a short-lived thread (it may be large, or slow to come).
+pub fn submit(read: Read, done: impl FnOnce(Outcome) + Send + 'static) {
+    let done = move |outcome: Outcome| {
+        log::info!("clipboard: {outcome:?}");
+        done(outcome);
+    };
+    match read {
+        Read::Skip(outcome) => done(outcome),
+        Read::Text(text) => done(clip::send(ClipContent::Text(text))),
+        Read::Image { mime, fd } => {
+            let spawned = std::thread::Builder::new()
+                .name("cds-clip-read".into())
+                .spawn(move || done(read_image(mime, fd)));
+            if let Err(e) = spawned {
+                log::error!("clipboard: can't start a thread to read the image: {e}");
+            }
+        }
+    }
+}
+
+fn read_image(mime: String, fd: OwnedFd) -> Outcome {
+    let mut file = File::from(fd);
+    let mut data = Vec::new();
+    if let Ok(meta) = file.metadata()
+        && meta.is_file()
+    {
+        if meta.len() > MAX_CLIP_IMAGE as u64 {
+            return Outcome::TooBig;
+        }
+        data.reserve_exact(meta.len() as usize);
+    }
+    if let Err(e) = (&mut file).take(MAX_CLIP_IMAGE as u64 + 1).read_to_end(&mut data) {
+        log::warn!("clipboard: reading the image: {e}");
+        return Outcome::Failed;
+    }
+    if data.len() > MAX_CLIP_IMAGE {
+        return Outcome::TooBig;
+    }
+    // Shares may say only image/*; the bytes say what it is.
+    let mime = clip::sniff_image(&data).map_or(mime, String::from);
+    clip::send(ClipContent::Image { mime, data })
+}
+
+/// Shows the outcome as a toast (from any thread).
+pub fn tell(outcome: &Outcome) {
+    ui::toast(&outcome.text());
+}
+
+/// Empties the clipboard.
+pub fn clear(env: &mut Env, context: &JObject) -> Result<()> {
+    env.with_local_frame(4, |env| {
+        let manager = clipboard_manager(env, context)?;
+        env.call_method(&manager, jni_str!("clearPrimaryClip"), jni_sig!("()V"), &[])?;
+        Ok(())
+    })
+}
+
+/// An Intent opening `ClipActivity`, which reads the clipboard once it has focus, sends it,
+/// and finishes.
+pub fn clip_intent<'local>(env: &mut Env<'local>, context: &JObject) -> Result<JObject<'local>> {
+    env.with_local_frame_returning_local::<_, JObject, _>(4, |env| {
+        let intent = env.new_object(jni_str!("android/content/Intent"), jni_sig!("()V"), &[])?;
+        let name = env.new_string(CLIP_ACTIVITY)?;
+        env.call_method(
+            &intent,
+            jni_str!("setClassName"),
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;"),
+            &[context.into(), (&name).into()],
+        )?;
+        env.call_method(&intent, jni_str!("addFlags"), jni_sig!("(I)Landroid/content/Intent;"), &[JValue::Int(
+            FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_NO_ANIMATION,
+        )])?;
+        Ok(intent)
+    })
+}
+
+/// [`clip_intent`] as a PendingIntent, for the tile (Android 14+) and the notification action.
+pub fn send_intent<'local>(env: &mut Env<'local>, context: &JObject) -> Result<JObject<'local>> {
+    env.with_local_frame_returning_local::<_, JObject, _>(4, |env| {
+        let intent = clip_intent(env, context)?;
+        env.call_static_method(
+            jni_str!("android/app/PendingIntent"),
+            jni_str!("getActivity"),
+            jni_sig!("(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;"),
+            &[context.into(), JValue::Int(0), (&intent).into(), JValue::Int(FLAG_IMMUTABLE | FLAG_UPDATE_CURRENT)],
+        )?
+        .l()
+    })
+}
+
 fn clipboard_manager<'local>(env: &mut Env<'local>, context: &JObject) -> Result<JObject<'local>> {
     let name = env.new_string("clipboard")?;
     let manager = env
@@ -105,6 +315,19 @@ fn clipboard_manager<'local>(env: &mut Env<'local>, context: &JObject) -> Result
         return Err(Error::NullPtr("no clipboard service"));
     }
     Ok(manager)
+}
+
+fn resolver<'local>(env: &mut Env<'local>, context: &JObject) -> Result<JObject<'local>> {
+    env.call_method(context, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?.l()
+}
+
+/// The type a content URI's provider gives, if any.
+fn content_type(env: &mut Env, context: &JObject, uri: &JObject) -> Result<Option<String>> {
+    let resolver = resolver(env, context)?;
+    let ty = env
+        .call_method(&resolver, jni_str!("getType"), jni_sig!("(Landroid/net/Uri;)Ljava/lang/String;"), &[uri.into()])?
+        .l()?;
+    to_string(env, &ty)
 }
 
 fn parse_uri<'local>(env: &mut Env<'local>, uri: &str) -> Result<JObject<'local>> {
