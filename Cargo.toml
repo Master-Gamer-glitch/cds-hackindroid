@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/cds", "crates/cds-proto", "crates/cds-android", "crates/dexgen", "crates/xtask"]
+default-members = ["crates/cds", "crates/cds-proto", "crates/dexgen", "crates/xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/Master-Gamer-glitch/cds-hackindroid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

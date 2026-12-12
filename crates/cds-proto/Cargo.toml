@@ -1,0 +1,9 @@
+[package]
+name = "cds-proto"
+description = "Pairing, encryption and messages shared by the cds Mac and Android sides"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

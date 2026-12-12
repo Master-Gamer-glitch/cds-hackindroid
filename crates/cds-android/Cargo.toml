@@ -1,0 +1,13 @@
+[package]
+name = "cds-android"
+description = "The cds Android app: a Rust cdylib behind NativeActivity and dexgen stubs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "cds_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

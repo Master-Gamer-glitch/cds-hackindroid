@@ -1,0 +1,9 @@
+[package]
+name = "dexgen"
+description = "Writes Android dex files for stub classes whose methods are native, so the app needs no Java"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

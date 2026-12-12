@@ -1,0 +1,9 @@
+[package]
+name = "cds"
+description = "Cross-device services between Android and Apple devices, with the Mac as relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
