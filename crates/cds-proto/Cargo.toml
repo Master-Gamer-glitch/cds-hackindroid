@@ -6,4 +6,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# mDNS advertise (Mac) and browse (Android) for `_cds._tcp.local.`.
+mdns = ["dep:mdns-sd"]
+
 [dependencies]
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "sync", "time"] }
+mdns-sd = { version = "0.22", default-features = false, features = ["async"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "sync", "time", "rt", "macros", "test-util"] }
