@@ -111,7 +111,7 @@ fn apk_passes_sdk_tools() {
         "A: http://schemas.android.com/apk/res/android:foregroundServiceType(0x01010599)=0x00000010",
         "A: http://schemas.android.com/apk/res/android:launchMode(0x0101001d)=2",
         "A: http://schemas.android.com/apk/res/android:extractNativeLibs(0x010104ea)=false",
-        "A: http://schemas.android.com/apk/res/android:theme(0x01010000)=@0x01030129",
+        "A: http://schemas.android.com/apk/res/android:theme(0x01010000)=@0x01030010",
         "A: http://schemas.android.com/apk/res/android:scheme(0x01010027)=\"cds\"",
         "A: http://schemas.android.com/apk/res/android:value(0x01010024)=\"cds_android\"",
     ] {
