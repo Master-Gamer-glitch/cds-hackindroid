@@ -116,6 +116,19 @@ LEB128 (at most 10 bytes, fits u64); `str` is `varint length || UTF-8`;
 fields it knows and reads absent trailing fields as 0 or empty, so new
 fields are only ever appended.
 
+### Clipboard
+
+A side that lists `clipboard` in its Hello caps sends and takes Clip; a
+side sends Clip only to peers that list it. On a copy the sender picks a
+new random id. The Mac writes a phone's clip to its clipboard (Universal
+Clipboard then takes it to the iPhone) and forwards it, body unchanged, to
+the other phones that list `clipboard`, never back to the sender. Each
+side remembers the ids it sent or wrote lately and neither sends a clip it
+wrote back nor takes one it already has. Images the Mac sends are
+`image/png` (or `image/jpeg` if that is all it has); the Mac takes PNG,
+JPEG, GIF, WebP and HEIC. Copies marked secret (password managers) and text
+over 1 MiB are not sent.
+
 ## Discovery
 
 The Mac advertises `_cds._tcp.local.` with its name as the instance
