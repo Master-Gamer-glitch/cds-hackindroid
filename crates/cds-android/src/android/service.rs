@@ -46,25 +46,8 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onCreate<'caller>(
         }
         let _ = attempt(env, "CdsService: notification channel", |env| create_channel(env, &this));
         // Android kills the app if startForeground doesn't follow startForegroundService
-        // within seconds, so do it right here on the main thread.
-        let started = env.with_local_frame(8, |env| {
-            let notification = notification(env, &this, &core::status())?;
-            env.call_method(
-                &this,
-                jni_str!("startForeground"),
-                jni_sig!("(ILandroid/app/Notification;I)V"),
-                &[
-                    JValue::Int(NOTIFICATION_ID),
-                    (&notification).into(),
-                    JValue::Int(FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE),
-                ],
-            )?;
-            Ok(())
-        });
-        if let Err(e) = started {
-            // ForegroundServiceStartNotAllowedException or SecurityException: run nothing.
-            log_error(env, "CdsService: startForeground", e);
-            env.call_method(&this, jni_str!("stopSelf"), jni_sig!("()V"), &[])?;
+        // within seconds, so do it right here on the main thread, whatever else failed.
+        if !start_foreground(env, &this) {
             return Ok(());
         }
         core::start_work(run);
@@ -73,6 +56,72 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onCreate<'caller>(
         Ok(())
     })
     .resolve_with::<LogAndClear, _>(|| "CdsService.onCreate")
+}
+
+/// Calls startForeground with the status notification (or, if building that fails, a bare
+/// one: the call itself must happen). Returns whether the service is now in the foreground.
+///
+/// If startForeground throws, stopping the service is only safe when the system has already
+/// dropped its "must call startForeground" mark, or stopSelf crashes the app ("did not then
+/// call Service.startForeground()"). AOSP's ActiveServices.setServiceForegroundInnerLocked
+/// drops it before it refuses with ServiceStartNotAllowedException (for example
+/// ForegroundServiceStartNotAllowedException) or SecurityException (an app op; the one for a
+/// missing FOREGROUND_SERVICE permission comes earlier, but the manifest has it), and not
+/// before its argument checks (IllegalArgumentException). So the service stops itself only after the
+/// former; after anything else, stopping can't help and it is left to the system.
+fn start_foreground(env: &mut Env, this: &JObject) -> bool {
+    let started: Result<()> = env.with_local_frame(8, |env| {
+        let notification = match notification(env, this, &core::status()) {
+            Ok(n) => n,
+            Err(e) => {
+                log_error(env, "CdsService: notification", e);
+                bare_notification(env, this)?
+            }
+        };
+        env.call_method(
+            this,
+            jni_str!("startForeground"),
+            jni_sig!("(ILandroid/app/Notification;I)V"),
+            &[JValue::Int(NOTIFICATION_ID), (&notification).into(), JValue::Int(FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)],
+        )?;
+        Ok(())
+    });
+    let Err(e) = started else { return true };
+    let refused = match env.exception_catch() {
+        Err(jni::errors::Error::CaughtJavaException { exception, name, msg, .. }) => {
+            log::error!("CdsService: startForeground: {name}: {msg}");
+            let is = |env: &mut Env, class| env.is_instance_of(&exception, class).unwrap_or(false);
+            is(env, jni_str!("android/app/ServiceStartNotAllowedException"))
+                || is(env, jni_str!("java/lang/SecurityException"))
+        }
+        _ => {
+            log::error!("CdsService: startForeground: {e}");
+            false
+        }
+    };
+    if refused {
+        // Not allowed to run in the foreground now: run nothing.
+        let _ = attempt(env, "CdsService: stopSelf", |env| {
+            env.call_method(this, jni_str!("stopSelf"), jni_sig!("()V"), &[])?;
+            Ok(())
+        });
+    }
+    false
+}
+
+/// The least notification startForeground takes: the channel and the icon.
+fn bare_notification<'local>(env: &mut Env<'local>, context: &JObject) -> Result<JObject<'local>> {
+    let icon = env
+        .get_static_field(jni_str!("android/R$drawable"), jni_str!("stat_sys_data_bluetooth"), jni_sig!("I"))?
+        .i()?;
+    let channel = env.new_string(CHANNEL_ID)?;
+    let builder = env.new_object(
+        jni_str!("android/app/Notification$Builder"),
+        jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
+        &[context.into(), (&channel).into()],
+    )?;
+    env.call_method(&builder, jni_str!("setSmallIcon"), jni_sig!("(I)Landroid/app/Notification$Builder;"), &[JValue::Int(icon)])?;
+    env.call_method(&builder, jni_str!("build"), jni_sig!("()Landroid/app/Notification;"), &[])?.l()
 }
 
 #[unsafe(no_mangle)]
