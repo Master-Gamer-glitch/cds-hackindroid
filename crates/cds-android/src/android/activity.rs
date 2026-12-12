@@ -22,16 +22,13 @@ use jni::objects::{JObject, JObjectArray, JString};
 use jni::vm::JavaVM;
 use jni::{Env, EnvUnowned, JValue, jni_sig, jni_str};
 
-use super::app;
 use super::jni_util::{LogAndClear, attempt};
-use super::logger;
+use super::{app, logger, ui};
 use crate::core;
 use crate::launch::{PermissionFlow, is_pair_uri};
 
 const POST_NOTIFICATIONS: &str = "android.permission.POST_NOTIFICATIONS";
 const PERMISSION_REQUEST: i32 = 1;
-// android.widget.Toast.LENGTH_SHORT
-const LENGTH_SHORT: i32 = 0;
 
 /// `ANativeActivity` from the NDK's android/native_activity.h.
 #[repr(C)]
@@ -137,14 +134,17 @@ fn on_create(env: &mut Env, this: &JObject, state: &mut State) -> Result<()> {
     }
     let _ = attempt(env, "activity: start service", app::start_service);
     let granted = attempt(env, "activity: check permission", |env| notifications_allowed(env, this));
+    // With a pairing link, the link shows "Pairing with ..." and the outcome as toasts.
     let message = if pairing {
-        "cds: pairing link received"
+        None
     } else if app::files_dir().is_some_and(core::is_paired) {
-        "cds is running"
+        Some("cds is running")
     } else {
-        "cds is running, not paired yet"
+        Some("cds is running, not paired yet. Run cds pair on the Mac.")
     };
-    let _ = attempt(env, "activity: toast", |env| toast(env, message));
+    if let Some(message) = message {
+        let _ = attempt(env, "activity: toast", |env| ui::show(env, message));
+    }
     if granted == Some(false)
         && attempt(env, "activity: request permission", |env| request_notifications(env, this)).is_some()
     {
@@ -294,21 +294,6 @@ fn request_notifications(env: &mut Env, this: &JObject) -> Result<()> {
         &[(&names).into(), JValue::Int(PERMISSION_REQUEST)],
     )?;
     log::info!("activity: asked for notifications");
-    Ok(())
-}
-
-fn toast(env: &mut Env, text: &str) -> Result<()> {
-    let app = app::get().ok_or(jni::errors::Error::NullPtr("app not initialized"))?;
-    let text = env.new_string(text)?;
-    let toast = env
-        .call_static_method(
-            jni_str!("android/widget/Toast"),
-            jni_str!("makeText"),
-            jni_sig!("(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"),
-            &[app.context().into(), (&text).into(), JValue::Int(LENGTH_SHORT)],
-        )?
-        .l()?;
-    env.call_method(&toast, jni_str!("show"), jni_sig!("()V"), &[])?;
     Ok(())
 }
 

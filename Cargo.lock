@@ -110,6 +110,7 @@ dependencies = [
 name = "cds-android"
 version = "0.1.0"
 dependencies = [
+ "cds-proto",
  "jni",
  "log",
  "tokio",

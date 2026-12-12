@@ -9,4 +9,5 @@ pub mod logger;
 pub mod proxy;
 pub mod receiver;
 pub mod service;
+pub mod ui;
 pub mod wifi;

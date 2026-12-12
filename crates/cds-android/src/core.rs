@@ -7,19 +7,25 @@
 //! Long-running work (the link to the Mac) is owned by the foreground service: it calls
 //! [`start_work`] when it is created and [`stop_work`] when it is destroyed, so the work stops
 //! cleanly while the runtime stays up for the next start.
+//!
+//! The rest of the app talks to the link through the core: [`send_event`] (pairing links,
+//! network changes) goes in, [`session`] and [`incoming`] give later features a way to send
+//! messages to the Mac and to receive its messages.
 
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use cds_proto::{Envelope, Sender};
 use tokio::runtime::{Builder, Handle};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-/// File in the app's files dir that exists once a Mac is paired. cds-proto's pairing will
-/// write the peer's keys there; until then nothing creates it.
-pub const PEER_FILE: &str = "peer";
+use crate::store;
+
+/// Messages from the Mac that subscribers have not read yet, per subscriber.
+const INCOMING_BACKLOG: usize = 16;
 
 /// How long stopped work gets to wind down before it is aborted.
 const STOP_GRACE: Duration = Duration::from_secs(2);
@@ -28,8 +34,8 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     NotPaired,
-    /// Paired, but not connected to the Mac right now.
-    Waiting,
+    /// Paired with the Mac of this name, but not connected to it right now.
+    Waiting(String),
     /// Connected to the Mac with this name.
     Connected(String),
 }
@@ -39,17 +45,41 @@ impl Status {
     pub fn text(&self) -> String {
         match self {
             Status::NotPaired => "Not paired".into(),
-            Status::Waiting => "Waiting for the Mac".into(),
+            Status::Waiting(mac) => format!("Waiting for {mac}"),
             Status::Connected(mac) => format!("Connected to {mac}"),
         }
     }
+}
+
+/// What the link to the Mac is told from outside.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A `cds://pair?...` link arrived (opened, or found on the clipboard).
+    Pair(String),
+    /// The default network came up (or changed): retry the Mac now.
+    NetworkAvailable,
+    /// The default network went away.
+    NetworkLost,
+}
+
+/// The live session with the Mac.
+#[derive(Clone)]
+pub struct Session {
+    /// The Mac's name.
+    pub mac: String,
+    /// Sends messages to the Mac; fails once the session has ended.
+    pub sender: Sender,
 }
 
 pub struct Core {
     handle: Handle,
     status: watch::Sender<Status>,
     work: Mutex<Option<Work>>,
-    pair_uri: Mutex<Option<String>>,
+    events: mpsc::UnboundedSender<Event>,
+    /// The link's inbox; whoever runs the link holds the lock.
+    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>,
+    session: watch::Sender<Option<Session>>,
+    incoming: broadcast::Sender<Envelope>,
 }
 
 struct Work {
@@ -58,9 +88,16 @@ struct Work {
 }
 
 /// Handed to the work future; resolves once [`stop_work`] is called.
+#[derive(Clone)]
 pub struct Stop(watch::Receiver<bool>);
 
 impl Stop {
+    /// A stop signal: send `true` on the returned sender (or drop it) to stop.
+    pub fn channel() -> (watch::Sender<bool>, Stop) {
+        let (tx, rx) = watch::channel(false);
+        (tx, Stop(rx))
+    }
+
     pub async fn wait(&mut self) {
         // An error means the sender is gone, which also means stop.
         let _ = self.0.wait_for(|stop| *stop).await;
@@ -90,11 +127,15 @@ pub fn start() -> &'static Core {
             .expect("spawn the cds-core thread");
         let handle = rx.recv().expect("the cds-core runtime starts");
         log::info!("core: started");
+        let (events, inbox) = mpsc::unbounded_channel();
         Core {
             handle,
             status: watch::Sender::new(Status::NotPaired),
             work: Mutex::new(None),
-            pair_uri: Mutex::new(None),
+            events,
+            inbox: tokio::sync::Mutex::new(inbox),
+            session: watch::Sender::new(None),
+            incoming: broadcast::Sender::new(INCOMING_BACKLOG),
         }
     })
 }
@@ -131,8 +172,8 @@ where
     if slot.as_ref().is_some_and(|w| !w.task.is_finished()) {
         return;
     }
-    let (stop, rx) = watch::channel(false);
-    let task = core.handle.spawn(work(Stop(rx)));
+    let (stop, rx) = Stop::channel();
+    let task = core.handle.spawn(work(rx));
     *slot = Some(Work { stop, task });
     log::info!("core: work started");
 }
@@ -182,19 +223,49 @@ pub fn watch_status() -> watch::Receiver<Status> {
 
 /// Whether a Mac is paired, judged by the peer file in the app's files dir.
 pub fn is_paired(files_dir: &Path) -> bool {
-    files_dir.join(PEER_FILE).is_file()
+    files_dir.join(store::PEER_FILE).is_file()
 }
 
-/// A `cds://pair?...` link opened the app. cds-proto will parse it; for now it is stored.
-/// The query holds pairing secrets, so only its length is logged.
+/// Tells the link about `event`. Events wait in the link's inbox while it isn't running.
+pub fn send_event(event: Event) {
+    let _ = start().events.send(event);
+}
+
+/// A `cds://pair?...` link arrived: the link pairs with it. The query holds pairing secrets,
+/// so only its length is logged.
 pub fn on_pair_uri(uri: String) {
     log::info!("core: pairing link received ({} bytes)", uri.len());
-    *lock(&start().pair_uri) = Some(uri);
+    send_event(Event::Pair(uri));
 }
 
-/// Takes the last pairing link, if one arrived since the last call.
-pub fn take_pair_uri() -> Option<String> {
-    lock(&start().pair_uri).take()
+/// The link's inbox. The link holds the lock while it runs, so there is one reader.
+pub async fn inbox() -> tokio::sync::MutexGuard<'static, mpsc::UnboundedReceiver<Event>> {
+    start().inbox.lock().await
+}
+
+/// The session with the Mac, if connected.
+pub fn session() -> Option<Session> {
+    start().session.borrow().clone()
+}
+
+/// A receiver that sees the session come and go.
+pub fn watch_session() -> watch::Receiver<Option<Session>> {
+    start().session.subscribe()
+}
+
+pub fn set_session(session: Option<Session>) {
+    start().session.send_replace(session);
+}
+
+/// Messages from the Mac (except Hello, Ping and Pong), from now on. A slow reader loses the
+/// oldest ones beyond a small backlog.
+pub fn incoming() -> broadcast::Receiver<Envelope> {
+    start().incoming.subscribe()
+}
+
+/// Hands a message from the Mac to the subscribers (dropped if there are none).
+pub fn publish(envelope: Envelope) {
+    let _ = start().incoming.send(envelope);
 }
 
 /// Locks `m`, recovering from a poisoned lock (a panic elsewhere must not wedge the core).
@@ -258,14 +329,19 @@ mod tests {
     #[test]
     fn status_text() {
         assert_eq!(Status::NotPaired.text(), "Not paired");
-        assert_eq!(Status::Waiting.text(), "Waiting for the Mac");
+        assert_eq!(Status::Waiting("Studio".into()).text(), "Waiting for Studio");
     }
 
     #[test]
-    fn pair_uri_is_stored_once() {
+    fn pair_uri_reaches_the_inbox() {
         on_pair_uri("cds://pair?k=abc".into());
-        assert_eq!(take_pair_uri().as_deref(), Some("cds://pair?k=abc"));
-        assert_eq!(take_pair_uri(), None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(spawn(async move {
+            let mut inbox = inbox().await;
+            tx.send(inbox.recv().await).unwrap();
+        }));
+        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(got, Some(Event::Pair("cds://pair?k=abc".into())));
     }
 
     #[test]
@@ -273,7 +349,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cds-android-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!is_paired(&dir));
-        std::fs::write(dir.join(PEER_FILE), b"x").unwrap();
+        std::fs::write(dir.join(store::PEER_FILE), b"x").unwrap();
         assert!(is_paired(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }

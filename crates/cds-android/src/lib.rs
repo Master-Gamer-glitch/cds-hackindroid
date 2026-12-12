@@ -7,4 +7,6 @@
 pub mod android;
 pub mod core;
 pub mod launch;
+pub mod link;
 pub mod registry;
+pub mod store;
