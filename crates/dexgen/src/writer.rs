@@ -833,7 +833,7 @@ mod tests {
             }],
             methods: vec![],
         };
-        assert!(std::panic::catch_unwind(|| write(&[class.clone()])).is_err(), "store count mismatch");
+        assert!(std::panic::catch_unwind(|| write(std::slice::from_ref(&class))).is_err(), "store count mismatch");
         let class = Class {
             fields: vec![Field { name: "y", ty: "Ljava/lang/String;" }, Field { name: "z", ty: "J" }],
             constructors: vec![Constructor {
