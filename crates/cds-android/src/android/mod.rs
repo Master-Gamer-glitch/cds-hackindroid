@@ -4,11 +4,14 @@
 
 pub mod activity;
 pub mod app;
+pub mod clipboard;
 pub mod jni_util;
 pub mod logger;
 pub mod net;
+pub mod provider;
 pub mod proxy;
 pub mod receiver;
 pub mod service;
+pub mod tile;
 pub mod ui;
 pub mod wifi;

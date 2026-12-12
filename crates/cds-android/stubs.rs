@@ -70,6 +70,63 @@ pub fn classes() -> Vec<Class> {
                 native("onLost", "(Landroid/net/Network;)V"),
             ],
         },
+        // Serves the image from the Mac that is on the clipboard (see src/android/provider.rs).
+        Class {
+            name: "org/hackindroid/cds/ClipProvider",
+            superclass: "android/content/ContentProvider",
+            interfaces: vec![],
+            load_library: Some(LIBRARY),
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![
+                native("onCreate", "()Z"),
+                native(
+                    "query",
+                    "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+                ),
+                native("getType", "(Landroid/net/Uri;)Ljava/lang/String;"),
+                native("insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;"),
+                native(
+                    "update",
+                    "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I",
+                ),
+                native("delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I"),
+                native("openFile", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;"),
+            ],
+        },
+        // Opened by the "Send clipboard" tile and notification action: the same native code as
+        // the launcher (NativeActivity), told apart by class. Reads the clipboard once it has
+        // window focus, which only the focused app may.
+        Class {
+            name: "org/hackindroid/cds/ClipActivity",
+            superclass: "android/app/NativeActivity",
+            interfaces: vec![],
+            load_library: None,
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![],
+        },
+        // The share target (Share > cds): sends shared text or an image to the Mac's
+        // clipboard. Exported, unlike ClipActivity, and only ever handles ACTION_SEND.
+        Class {
+            name: "org/hackindroid/cds/ShareActivity",
+            superclass: "android/app/NativeActivity",
+            interfaces: vec![],
+            load_library: None,
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![],
+        },
+        // The "Send clipboard" Quick Settings tile.
+        Class {
+            name: "org/hackindroid/cds/ClipTile",
+            superclass: "android/service/quicksettings/TileService",
+            interfaces: vec![],
+            load_library: Some(LIBRARY),
+            fields: vec![],
+            constructors: vec![],
+            methods: vec![native("onStartListening", "()V"), native("onClick", "()V")],
+        },
     ]
 }
 

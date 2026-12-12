@@ -43,10 +43,58 @@
             </intent-filter>
         </activity>
 
+        <!-- Opened by the tile and the notification action: reads the clipboard once it has
+             window focus (only the focused app may), sends it to the Mac, finishes. -->
+        <activity
+            android:name="org.hackindroid.cds.ClipActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            <meta-data android:name="android.app.lib_name" android:value="cds_android" />
+        </activity>
+
+        <!-- Share > cds: sends shared text or an image to the Mac's clipboard, finishes. -->
+        <activity
+            android:name="org.hackindroid.cds.ShareActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            <meta-data android:name="android.app.lib_name" android:value="cds_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name="org.hackindroid.cds.CdsService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name="org.hackindroid.cds.ClipTile"
+            android:exported="true"
+            android:label="Send clipboard"
+            android:icon="@android:drawable/ic_menu_share"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- The image from the Mac on the clipboard. Not exported: the clipboard service grants
+             the app that pastes read access to the one URI. -->
+        <provider
+            android:name="org.hackindroid.cds.ClipProvider"
+            android:authorities="org.hackindroid.cds.clip"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <receiver
             android:name="org.hackindroid.cds.BootReceiver"

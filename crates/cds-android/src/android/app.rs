@@ -23,6 +23,7 @@ pub struct App {
     loader: Global<JClassLoader<'static>>,
     native_handler: Global<JClass<'static>>,
     files_dir: PathBuf,
+    cache_dir: PathBuf,
     device_name: String,
 }
 
@@ -69,11 +70,8 @@ pub fn init(env: &mut Env, context: &JObject) -> Result<&'static App> {
             jni_str!("org.hackindroid.cds.NativeHandler"),
             false,
         )?;
-        let dir = env.call_method(&ctx, jni_str!("getFilesDir"), jni_sig!("()Ljava/io/File;"), &[])?.l()?;
-        let path = env
-            .call_method(&dir, jni_str!("getAbsolutePath"), jni_sig!("()Ljava/lang/String;"), &[])?
-            .l()?;
-        let files_dir = env.cast_local::<JString>(path)?.try_to_string(env)?;
+        let files_dir = dir_path(env, &ctx, jni_str!("getFilesDir"))?;
+        let cache_dir = dir_path(env, &ctx, jni_str!("getCacheDir"))?;
         let device_name = attempt(env, "app: device name", |env| device_name(env, &ctx))
             .and_then(|n| store::clean_name(&n))
             .unwrap_or_else(|| "Android".into());
@@ -82,6 +80,7 @@ pub fn init(env: &mut Env, context: &JObject) -> Result<&'static App> {
             loader: env.new_global_ref(&loader)?,
             native_handler: env.new_global_ref(&native_handler)?,
             files_dir: files_dir.into(),
+            cache_dir: cache_dir.into(),
             device_name,
         })
     })?;
@@ -89,6 +88,12 @@ pub fn init(env: &mut Env, context: &JObject) -> Result<&'static App> {
     // global refs would just be deleted here.
     let app = APP.get_or_init(move || app);
     core::start();
+    // Until the link runs, the status says who is paired (the clipboard's messages name the Mac).
+    if core::status() == core::Status::NotPaired
+        && let Some(mac) = store::load_mac(app.files_dir())
+    {
+        core::set_status(core::Status::Waiting(mac.name));
+    }
     log::info!("app: initialized");
     Ok(app)
 }
@@ -118,10 +123,29 @@ impl App {
         &self.files_dir
     }
 
+    /// The app's cache dir, for received clipboard images.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
     /// The name the user gave the device (Settings, About), else its model, as of start.
     pub fn device_name(&self) -> &str {
         &self.device_name
     }
+}
+
+/// The absolute path of the dir a `()Ljava/io/File;` Context method returns, e.g. getCacheDir.
+pub fn dir_path(env: &mut Env, context: &JObject, method: &jni::strings::JNIStr) -> Result<String> {
+    env.with_local_frame(4, |env| {
+        let dir = env.call_method(context, method, jni_sig!("()Ljava/io/File;"), &[])?.l()?;
+        if dir.is_null() {
+            return Err(jni::errors::Error::NullPtr("no such dir"));
+        }
+        let path = env
+            .call_method(&dir, jni_str!("getAbsolutePath"), jni_sig!("()Ljava/lang/String;"), &[])?
+            .l()?;
+        env.cast_local::<JString>(path)?.try_to_string(env)
+    })
 }
 
 /// `Settings.Global` `device_name`, else `Build.MODEL`.

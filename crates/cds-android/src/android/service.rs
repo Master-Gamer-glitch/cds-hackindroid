@@ -1,6 +1,7 @@
 //! `org.hackindroid.cds.CdsService`: the foreground service that keeps the core running with
 //! the app closed. It runs the link to the Mac (crate::link) and its notification shows the
-//! link's state.
+//! link's state. Clips from the Mac go on the clipboard (crate::clip); while connected, the
+//! notification has a "Send clipboard" action.
 
 use jni::errors::Result;
 use jni::objects::JObject;
@@ -11,9 +12,10 @@ use cds_proto::{Envelope, Hello};
 
 use super::jni_util::{LogAndClear, attempt, log_error};
 use super::wifi::MulticastLock;
+use super::clipboard::{self, Clipboard};
 use super::{app, net, ui};
 use crate::core::{self, Session, Status, Stop};
-use crate::{link, store};
+use crate::{clip, link, store};
 
 const CHANNEL_ID: &str = "cds";
 const CHANNEL_NAME: &str = "Connection";
@@ -111,8 +113,10 @@ pub extern "system" fn Java_org_hackindroid_cds_CdsService_onDestroy<'caller>(
 /// The service's work on the core thread: the link to the Mac, and the notification kept in
 /// step with its status.
 async fn run(stop: Stop) {
-    // Notifications first: they subscribe to the status before the link first sets it.
-    tokio::join!(notifications(stop.clone()), run_link(stop));
+    // Notifications and the clipboard first: they subscribe to the status and the Mac's
+    // messages before the link first sets or publishes any.
+    clip::set_release(clipboard::purge);
+    tokio::join!(notifications(stop.clone()), clip::receive(Clipboard, stop.clone()), run_link(stop));
 }
 
 async fn run_link(mut stop: Stop) {
@@ -123,7 +127,7 @@ async fn run_link(mut stop: Stop) {
             name: app.device_name().into(),
             platform: cds_proto::Platform::Android,
             version: env!("CARGO_PKG_VERSION").into(),
-            caps: Vec::new(),
+            caps: vec!["clipboard".into()],
         },
         mdns: true,
     };
@@ -262,5 +266,22 @@ fn notification<'local>(env: &mut Env<'local>, context: &JObject, status: &Statu
         &b,
         &[JValue::Int(FOREGROUND_SERVICE_IMMEDIATE)],
     )?;
+    if matches!(status, Status::Connected(_)) {
+        // Opens ClipActivity, which can read the clipboard (the service can't) and sends it.
+        let title = env.new_string("Send clipboard")?;
+        let intent = clipboard::send_intent(env, context)?;
+        let action = env.new_object(
+            jni_str!("android/app/Notification$Action$Builder"),
+            jni_sig!("(Landroid/graphics/drawable/Icon;Ljava/lang/CharSequence;Landroid/app/PendingIntent;)V"),
+            &[(&JObject::null()).into(), (&title).into(), (&intent).into()],
+        )?;
+        let action = env.call_method(&action, jni_str!("build"), jni_sig!("()Landroid/app/Notification$Action;"), &[])?.l()?;
+        env.call_method(
+            &builder,
+            jni_str!("addAction"),
+            jni_sig!("(Landroid/app/Notification$Action;)Landroid/app/Notification$Builder;"),
+            &[(&action).into()],
+        )?;
+    }
     env.call_method(&builder, jni_str!("build"), jni_sig!("()Landroid/app/Notification;"), &[])?.l()
 }

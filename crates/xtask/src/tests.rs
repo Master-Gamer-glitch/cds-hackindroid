@@ -120,6 +120,22 @@ fn apk_passes_sdk_tools() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Every framework resource the manifest may reference has the id android.jar gives it.
+#[test]
+fn framework_refs_match_android_jar() {
+    let Some(sdk) = sdk() else { return };
+    let jar = sdk.join(format!("platforms/android-{TARGET_SDK}/android.jar"));
+    if !jar.exists() {
+        eprintln!("{} not found; skipping", jar.display());
+        return;
+    }
+    let dump = tool("aapt2", &["dump", "resources"], &jar);
+    for &(name, id) in axml::framework_refs() {
+        let header = format!("resource 0x{id:08x} {name} PUBLIC");
+        assert!(dump.lines().any(|l| l.trim() == header), "android.jar has no {header}");
+    }
+}
+
 /// Every attribute in axml's table has the id, format and values android.jar gives it.
 #[test]
 fn attribute_table_matches_android_jar() {
