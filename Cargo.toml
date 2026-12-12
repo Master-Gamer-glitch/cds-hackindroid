@@ -14,3 +14,9 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# The disk on the dev Mac is small: line tables only and no incremental cache
+# keep debug builds to a few hundred MB.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
