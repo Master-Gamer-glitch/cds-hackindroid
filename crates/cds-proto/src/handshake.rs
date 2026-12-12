@@ -75,7 +75,7 @@ where
         return Err(Error::Protocol("bad preamble"));
     }
     let mut buf = vec![0u8; MAX_FRAME];
-    let (hs, new_pairing) = match pre[4] {
+    let (hs, pairing) = match pre[4] {
         MODE_PAIR => {
             let offer = offer.filter(|o| o.is_live()).ok_or(Error::Rejected)?;
             let psk = offer.secret().psk();
@@ -93,10 +93,7 @@ where
                 }
                 r => r?,
             }
-            if !offer.complete() {
-                return Err(Error::Rejected);
-            }
-            (hs, true)
+            (hs, Some(offer))
         }
         MODE_CONNECT => {
             let mut hs = Builder::new(CONNECT_PARAMS.parse()?)
@@ -112,14 +109,21 @@ where
                 return Err(Error::Rejected);
             }
             write_hs(&mut w, &mut hs, &mut buf, &[]).await?;
-            (hs, false)
+            (hs, None)
         }
         _ => return Err(Error::Protocol("unknown mode")),
     };
     let peer = remote_static(&hs)?;
     let mut conn = Connection::new(r, w, hs.into_stateless_transport_mode()?, peer);
     let hello = exchange_hello(&mut conn, hello).await?;
-    Ok(Accepted { conn, hello, new_pairing })
+    // Use the offer up only now, so a pairing that fails in the Hello
+    // exchange leaves the code good for another try.
+    if let Some(offer) = pairing
+        && !offer.complete()
+    {
+        return Err(Error::Rejected);
+    }
+    Ok(Accepted { conn, hello, new_pairing: pairing.is_some() })
 }
 
 /// Client side (phone): pair with the Mac from a scanned QR code. The Mac's
