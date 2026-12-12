@@ -6,8 +6,10 @@
 //! network comes back. It browses mDNS for the
 //! Mac for [`BROWSE_WINDOW`] after losing the session or the network, and otherwise at most
 //! every [`BROWSE_EVERY`] while retries fail, so the Wi-Fi multicast lock and the mDNS thread
-//! are only held briefly. An answer carrying the Mac's fingerprint updates the stored addresses
-//! and triggers a retry.
+//! are only held briefly. An answer carrying the Mac's fingerprint triggers a retry on the
+//! addresses it gives, then the stored ones. mDNS answers are unauthenticated, so their
+//! addresses are only tried: an address is stored once the Mac's key was proven on it (the IK
+//! handshake succeeded there).
 //!
 //! Plain Rust behind [`Platform`], so it runs and is tested on the host.
 
@@ -121,7 +123,8 @@ enum Next {
     Connected(Box<(Connection, Hello)>),
 }
 
-type Attempt = Pin<Box<dyn Future<Output = cds_proto::Result<(Connection, Hello)>> + Send>>;
+/// A connection attempt; on success, also the address that answered.
+type Attempt = Pin<Box<dyn Future<Output = cds_proto::Result<(Connection, Hello, SocketAddr)>> + Send>>;
 
 /// A running mDNS browse. The browser drops (stopping its thread) before the lock.
 struct Browse {
@@ -162,10 +165,12 @@ impl<P: Platform> Link<P> {
         let mut browse = self.start_browse();
         // Whether mDNS has answered in this browse: later answers only matter if they move the Mac.
         let mut seen = false;
+        // Where mDNS last said the Mac is: tried before the stored addresses, never stored as is.
+        let mut answered: Vec<SocketAddr> = Vec::new();
         let mut attempt: Option<Attempt> = None;
         let mut retry_at = Instant::now();
         if self.quick {
-            attempt = Some(self.attempt(&mac));
+            attempt = Some(self.attempt(&mac, &answered));
         } else {
             retry_at += self.backoff.next_delay();
         }
@@ -181,7 +186,7 @@ impl<P: Platform> Link<P> {
                         log::info!("link: network available, looking for {}", mac.name);
                         self.backoff.reset();
                         if attempt.is_none() {
-                            attempt = Some(self.attempt(&mac));
+                            attempt = Some(self.attempt(&mac, &answered));
                         }
                         match &mut browse {
                             Some(b) => b.until = Instant::now() + BROWSE_WINDOW,
@@ -200,15 +205,14 @@ impl<P: Platform> Link<P> {
                     }
                     Some(f) if f.fingerprint == fp => {
                         let addrs = usable(f.addrs);
-                        let moved = !addrs.is_empty() && !same_set(&addrs, &mac.addrs);
+                        let moved = !addrs.is_empty() && !same_set(&addrs, &mac.addrs) && !same_set(&addrs, &answered);
                         if moved {
-                            log::info!("link: mDNS: {} is at {addrs:?}", mac.name);
-                            mac.addrs = addrs;
-                            self.save(&mac);
+                            log::info!("link: mDNS: {} says it is at {addrs:?}", mac.name);
+                            answered = addrs;
                         }
                         // A new answer means the Mac is up: try now, on the new addresses if it moved.
                         if moved || (!seen && attempt.is_none()) {
-                            attempt = Some(self.attempt(&mac));
+                            attempt = Some(self.attempt(&mac, &answered));
                         }
                         seen = true;
                     }
@@ -217,7 +221,14 @@ impl<P: Platform> Link<P> {
                 r = run_attempt(&mut attempt) => {
                     attempt = None;
                     match r {
-                        Ok(c) => return Next::Connected(Box::new(c)),
+                        Ok((conn, hello, addr)) => {
+                            // The Mac proved its key on `addr`: it goes first in the stored list.
+                            if remember(&mut mac.addrs, addr) {
+                                log::info!("link: {} is at {addr} now", mac.name);
+                                self.save(&mac);
+                            }
+                            return Next::Connected(Box::new((conn, hello)));
+                        }
                         Err(e) => {
                             let delay = self.backoff.next_delay();
                             let delay_s = delay.as_secs_f32();
@@ -237,7 +248,7 @@ impl<P: Platform> Link<P> {
                         }
                     }
                 }
-                _ = sleep_until(retry_at), if attempt.is_none() => attempt = Some(self.attempt(&mac)),
+                _ = sleep_until(retry_at), if attempt.is_none() => attempt = Some(self.attempt(&mac, &answered)),
             }
         }
     }
@@ -327,15 +338,19 @@ impl<P: Platform> Link<P> {
         }
     }
 
-    /// Tries each address in turn. Of the errors, the one from furthest along is kept, so a
-    /// Mac that answered but refused the handshake isn't reported as an unreachable address.
-    fn attempt(&self, mac: &Mac) -> Attempt {
-        let (addrs, key, me, hello) = (mac.addrs.clone(), mac.key, self.me.clone(), self.cfg.hello.clone());
+    /// Tries `found` (from mDNS), then the stored addresses, each in turn. Of the errors, the one
+    /// from furthest along is kept, so a Mac that answered but refused the handshake isn't
+    /// reported as an unreachable address.
+    fn attempt(&self, mac: &Mac, found: &[SocketAddr]) -> Attempt {
+        let mut addrs = found.to_vec();
+        // Stored IPv6 addresses (from before the Mac's were dropped) aren't tried either.
+        addrs.extend(mac.addrs.iter().filter(|a| a.is_ipv4() && !found.contains(a)));
+        let (key, me, hello) = (mac.key, self.me.clone(), self.cfg.hello.clone());
         Box::pin(async move {
             let mut worst: Option<Error> = None;
             for a in &addrs {
                 match cds_proto::connect_any(std::slice::from_ref(a), &me, &key, &hello).await {
-                    Ok(c) => return Ok(c),
+                    Ok((conn, hello)) => return Ok((conn, hello, *a)),
                     Err(e) if worst.as_ref().is_none_or(|w| stage(&e) >= stage(w)) => worst = Some(e),
                     Err(_) => {}
                 }
@@ -393,27 +408,39 @@ fn reached(e: &Error) -> bool {
     stage(e) == 2
 }
 
-async fn run_attempt(attempt: &mut Option<Attempt>) -> cds_proto::Result<(Connection, Hello)> {
+async fn run_attempt(attempt: &mut Option<Attempt>) -> cds_proto::Result<(Connection, Hello, SocketAddr)> {
     match attempt {
         Some(a) => a.await,
         None => std::future::pending().await,
     }
 }
 
-/// Addresses worth storing: no IPv6 link-local ones (mDNS gives them without the scope a
-/// connect needs) and no unspecified ones.
+/// Addresses worth trying: IPv4 only, as the Mac listens on IPv4 only (mDNS also gives its
+/// IPv6 addresses, which would each cost a connect timeout), and no unspecified ones.
 fn usable(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
     for a in addrs {
         let ok = match a.ip() {
             IpAddr::V4(ip) => !ip.is_unspecified(),
-            IpAddr::V6(ip) => !ip.is_unspecified() && (ip.segments()[0] & 0xffc0) != 0xfe80,
+            IpAddr::V6(_) => false,
         };
         if ok && a.port() != 0 && !out.contains(&a) && out.len() < MAX_ADDRS {
             out.push(a);
         }
     }
     out
+}
+
+/// Puts `addr`, where the Mac just proved its key, first in `addrs` (at most [`MAX_ADDRS`]).
+/// Returns whether that changed anything.
+fn remember(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
+    if addrs.first() == Some(&addr) {
+        return false;
+    }
+    addrs.retain(|a| *a != addr && a.is_ipv4());
+    addrs.insert(0, addr);
+    addrs.truncate(MAX_ADDRS);
+    true
 }
 
 fn same_set(a: &[SocketAddr], b: &[SocketAddr]) -> bool {
@@ -549,7 +576,20 @@ mod tests {
     fn usable_addresses() {
         let a = |s: &str| s.parse::<SocketAddr>().unwrap();
         let got = usable(vec![a("10.0.0.2:5"), a("[fe80::1]:5"), a("10.0.0.2:5"), a("[2001:db8::1]:5"), a("0.0.0.0:5")]);
-        assert_eq!(got, vec![a("10.0.0.2:5"), a("[2001:db8::1]:5")]);
+        assert_eq!(got, vec![a("10.0.0.2:5")]);
         assert!(same_set(&[a("1.1.1.1:1"), a("2.2.2.2:2")], &[a("2.2.2.2:2"), a("1.1.1.1:1")]));
+    }
+
+    #[test]
+    fn proven_addresses_go_first() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let mut addrs = vec![a("10.0.0.2:5"), a("[2001:db8::1]:5"), a("10.0.0.3:5")];
+        assert!(!remember(&mut addrs, a("10.0.0.2:5")), "already first");
+        assert!(remember(&mut addrs, a("10.0.0.3:5")));
+        // Old IPv6 addresses go when the list changes.
+        assert_eq!(addrs, [a("10.0.0.3:5"), a("10.0.0.2:5")]);
+        let mut full: Vec<SocketAddr> = (1..=MAX_ADDRS as u8).map(|n| SocketAddr::from(([10, 0, 1, n], 5))).collect();
+        assert!(remember(&mut full, a("10.9.9.9:5")));
+        assert_eq!((full.len(), full[0]), (MAX_ADDRS, a("10.9.9.9:5")));
     }
 }
